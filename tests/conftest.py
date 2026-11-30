@@ -3,8 +3,31 @@
 import numpy as np
 import psims
 import pytest
+import os
+import pandas as pd
 import yaml
 from pyteomics.mass import calculate_mass, fast_mass, std_aa_mass
+import pathlib
+
+
+@pytest.fixture
+def mzml_small_ms1():
+    return (
+        pathlib.Path(__file__).parent
+        / ".."
+        / "sample_data"
+        / "sample_preprocessed_spectra.mzML"
+    )
+
+
+@pytest.fixture
+def tsv_small():
+    return (
+        pathlib.Path(__file__).parent
+        / ".."
+        / "sample_data"
+        / "dia_annotations.tsv"
+    )
 
 
 @pytest.fixture
@@ -243,12 +266,14 @@ def _create_mzml(peptides, mzml_file, random_state=42):
         )
         with writer.run(id=1, instrument_configuration="ic"):
             with writer.spectrum_list(len(peptides)):
-                for scan_id, peptide in zip(
-                    [
-                        "scan=17",
-                        "merged=11 frame=12 scanStart=763 scanEnd=787",
-                    ],
-                    peptides,
+                for i, (scan_id, peptide) in enumerate(
+                    zip(
+                        [
+                            "scan=17",
+                            "merged=11 frame=12 scanStart=763 scanEnd=787",
+                        ],
+                        peptides,
+                    )
                 ):
                     charge = rng.choice([2, 3])
 
@@ -267,6 +292,7 @@ def _create_mzml(peptides, mzml_file, random_state=42):
                         centroided=True,
                         params=[{"ms level": 2}],
                         precursor_information=precursor,
+                        scan_start_time=float(i + 1),
                     )
 
     return mzml_file
@@ -360,9 +386,13 @@ def _get_config_file(file_path, file_name, additional_cfg=None):
             "[Acetyl]-": 42.010565,
             "[Carbamyl]-": 43.005814,
             "[Ammonia-loss]-": -17.026549,
-            "[+25.980265]-": 25.980265,
+            "[+25.980265]-": 25.979265,
         },
         "new_token_init": {},
+        "width": 2,
+        "frag_class_weights": 20,
+        "frag_weight": 1e-3,
+        "min_fragment_coverage": 0.25,
     }
 
     if additional_cfg is not None:

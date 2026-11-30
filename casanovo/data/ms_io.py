@@ -11,11 +11,11 @@ from pathlib import Path
 
 import natsort
 
-from .. import __version__
+from ..version import _get_version
 from ..config import Config
 from .psm import PepSpecMatch
 
-logger = logging.getLogger("casanovo")
+logger = logging.getLogger(__name__)
 
 # MGF spectrum block delimiters and scan-number header prefixes.
 _MGF_BEGIN = "BEGIN IONS"
@@ -45,7 +45,7 @@ def _build_mgf_scan_index(mgf_path: str) -> Iterator[tuple[str, str]]:
     """
     index, current_scan, in_ions = 0, None, False
     try:
-        with open(mgf_path, errors="replace") as fh:
+        with open(mgf_path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 upper = line.strip().upper()
                 if upper == _MGF_BEGIN:
@@ -87,18 +87,23 @@ class MztabWriter:
         The name of the mzTab file.
     """
 
-    def __init__(self, filename: str):
+    def __init__(self, filename: str, model: str = "Casanovo"):
         self.filename = filename
+        self.package_version = _get_version()
+        self.model = model
         self.metadata = [
             ("mzTab-version", "1.0.0"),
             ("mzTab-mode", "Summary"),
             ("mzTab-type", "Identification"),
             (
                 "description",
-                f"Casanovo identification file "
+                f"{model} identification file "
                 f"{os.path.splitext(os.path.basename(self.filename))[0]}",
             ),
-            ("software[1]", f"[MS, MS:1003281, Casanovo, {__version__}]"),
+            (
+                "software[1]",
+                f"[MS, MS:1003281, {model}, {self.package_version}]",
+            ),
             (
                 "psm_search_engine_score[1]",
                 "[MS, MS:1001143, search engine specific score for PSMs, ]",
@@ -267,6 +272,7 @@ class MztabWriter:
                     ),
                 ]
             )
+
             by_id = operator.attrgetter("spectrum_id")
             for i, psm in enumerate(
                 natsort.natsorted(self.psms, key=by_id),
@@ -288,7 +294,7 @@ class MztabWriter:
                     "null",  # unique
                     self.database,  # database
                     self.database_version,  # database_version
-                    f"[MS, MS:1003281, Casanovo, {__version__}]",
+                    f"[MS, MS:1003281, {self.model}, {self.package_version}]",
                     psm.peptide_score,  # search_engine_score[1]
                     # FIXME: Modifications should be specified as
                     #  controlled vocabulary terms.

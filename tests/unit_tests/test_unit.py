@@ -1,9 +1,7 @@
-import collections
 import copy
 import datetime
 import functools
 import hashlib
-import heapq
 import io
 import logging
 import os
@@ -29,20 +27,421 @@ import pytest
 import requests
 import torch
 import pyteomics.mztab
+import pyteomics.mzml
 import pyteomics.proforma
 
-from casanovo import casanovo, denovo, utils
+from casanovo import casanovo, denovo, utils, shared_loading
 from casanovo.casanovo import _SharedFileIOParams
 from casanovo.config import Config
 from casanovo.data import db_utils, ms_io, psm
-from casanovo.denovo.dataloaders import DeNovoDataModule
-from casanovo.denovo.evaluate import aa_match, aa_match_batch, aa_match_metrics
+from casanovo.denovo.dataloaders import DeNovoDataModule, _unique_stems
+from casanovo.denovo.evaluate import (
+    aa_match,
+    aa_match_batch,
+    aa_match_metrics,
+)
 from casanovo.denovo.model import (
     DbSpec2Pep,
     Spec2Pep,
     _calc_match_score,
     _peptide_score,
 )
+from casanovo.casanovo import _CKPT_CASANOVO
+from casanovo.cascadia import _CKPT_CASCADIA
+
+import numpy as np
+import pytest
+from brainpy import isotopic_variants
+from pyteomics import mass
+
+PROTON = 1.007276
+
+
+def expected_isotope_peaks(seq, charge, n_top=3):
+    """Top-n isotope peaks for an unmodified peptide, computed independently."""
+    comp = dict(mass.Composition(sequence=seq))
+    peaks = isotopic_variants(comp, npeaks=6, charge=0)
+    peaks = sorted(peaks, key=lambda p: p.intensity, reverse=True)[:n_top]
+    peaks = sorted(peaks, key=lambda p: p.mz)
+    mz = np.array([(p.mz + charge * PROTON) / charge for p in peaks])
+    inten = np.array([p.intensity for p in peaks])
+    return mz, inten / inten.max()
+
+
+def test_dda_add_isotope(tmp_path, mzml_small):
+    # Read the real precursor m/z, RT and charge from the fixture file
+    with pyteomics.mzml.MzML(str(mzml_small)) as r:
+        ms2 = [s for s in r if s.get("ms level") == 2][:2]
+    assert len(ms2) == 2
+
+    peptides = ["LESLIEK", "PEPTIDEK"]
+
+    rows = []
+    seqs_charges = []
+    for s, seq in zip(ms2, peptides):
+        ion = s["precursorList"]["precursor"][0]["selectedIonList"][
+            "selectedIon"
+        ][0]
+        charge = int(ion["charge state"])
+        prec_mz = float(ion["selected ion m/z"])
+
+        # Guard against the fixture building spectra in a different order
+        assert prec_mz == pytest.approx(
+            pyteomics.mass.calculate_mass(sequence=seq, charge=charge),
+            abs=1e-2,
+        )
+
+        seqs_charges.append((seq, charge))
+        rows.append(
+            {
+                "file_path": os.path.realpath(
+                    mzml_small
+                ),  # same function the code uses
+                "sequence": seq,
+                "charge": charge,
+                "precursor_mz": prec_mz,
+                "retention_time": float(
+                    s["scanList"]["scan"][0]["scan start time"]
+                ),
+            }
+        )
+
+    annotations = pd.DataFrame(rows)
+
+    annotation_path = tmp_path / "annotations.tsv"
+    annotations.to_csv(annotation_path, sep="\t", index=False)
+
+    dataset = DeNovoDataModule(
+        lance_dir=None,
+        train_paths=[mzml_small],
+        casanovo=False,
+        max_charge=3,
+        train_annotation_path=str(annotation_path),
+        min_peaks=1,
+        shuffle=False,
+    )
+
+    dataset.setup(annotated=True, stage="fit")
+    train_dataset = dataset.train_dataset
+    assert train_dataset is not None
+    # Fails loudly if a spectrum was unannotated or dropped by preprocessing
+    assert dataset._get_n_spectra(train_dataset) == len(seqs_charges)
+
+    for i, (seq, charge) in enumerate(seqs_charges):
+        item = train_dataset[i]
+
+        stored_charge = int(np.asarray(item["precursor_charge"]).item())
+        assert stored_charge == charge
+
+        ms = np.asarray(item["ms_array"]).squeeze(0)
+        mz = np.asarray(item["mz_array"]).squeeze(0)
+        inten = np.asarray(item["intensity_array"]).squeeze(0)
+        win = np.asarray(item["scan_window_array"]).squeeze(0)
+
+        # 3 isotope peaks (MS1) were prepended, the rest are MS2
+        ms1 = ms == 1
+        assert ms1.sum() == 3
+        assert (ms == 2).sum() == len(ms) - 3
+
+        exp_mz, exp_int = expected_isotope_peaks(seq, charge)
+        np.testing.assert_allclose(mz[ms1], exp_mz, atol=1e-3)
+        np.testing.assert_allclose(inten[ms1], exp_int, atol=1e-3)
+
+        assert np.all(win == 0)
+        assert len(mz) == len(inten) == len(ms) == len(win)
+
+        # precursor m/z is jittered by up to +/-10
+        orig_prec = annotations["precursor_mz"].iloc[i]
+        stored_prec = float(np.asarray(item["precursor_mz"]).item())
+        assert abs(stored_prec - orig_prec) <= 10.0
+
+
+def test_select_top_peaks_orders_and_scales():
+    spec = {
+        "m/z array": np.array([300.0, 100.0, 200.0, 400.0]),
+        "intensity array": np.array([10.0, 40.0, 20.0, 5.0]),
+    }
+
+    dataset = DeNovoDataModule(None)
+    mzs, intensities = dataset._select_top_peaks(spec, sqrt_passes=1)
+
+    np.testing.assert_array_equal(mzs, [100.0, 200.0, 300.0, 400.0])
+    expected = np.sqrt([40.0, 20.0, 10.0, 5.0])
+    expected = expected / expected.max()
+    np.testing.assert_allclose(intensities, expected)
+
+    spec = {
+        "m/z array": np.array([100.0, 200.0]),
+        "intensity array": np.array([16.0, 4.0]),
+    }
+    mzs, intensities = dataset._select_top_peaks(spec, sqrt_passes=2)
+
+    expected = np.array([16.0, 4.0]) ** 0.25
+    expected = expected / expected.max()
+    np.testing.assert_array_equal(mzs, [100.0, 200.0])
+    np.testing.assert_allclose(intensities, expected)
+
+
+def test_select_top_peaks_none_keeps_all():
+    dataset = DeNovoDataModule(
+        max_peaks=None,
+        lance_dir=None,
+    )
+    spec = {
+        "m/z array": np.array([300.0, 100.0, 200.0]),
+        "intensity array": np.array([10.0, 30.0, 20.0]),
+    }
+    mzs, intensities = dataset._select_top_peaks(spec, sqrt_passes=1)
+
+    np.testing.assert_array_equal(
+        mzs,
+        np.array([100.0, 200.0, 300.0]),
+    )
+
+    intensities_true = np.array([30.0, 20.0, 10.0]) ** 0.5
+    intensities_true = intensities_true / intensities_true.max()
+
+    np.testing.assert_allclose(
+        intensities,
+        intensities_true,
+    )
+
+
+def test_select_top_peaks_empty_spectrum():
+    dataset = DeNovoDataModule(None)
+    spec = {"m/z array": np.array([]), "intensity array": np.array([])}
+    mzs, intensities = dataset._select_top_peaks(spec)
+    assert len(mzs) == 0
+    assert len(intensities) == 0
+
+
+def test_accumulate_scan_appends_across_calls():
+    prec_to_spec = {}
+    key = (450.0, 5.0, 2)
+
+    dataset = DeNovoDataModule(None)
+    dataset._accumulate_scan(
+        prec_to_spec,
+        key,
+        "scans",
+        "rts",
+        mzs=[100.0, 101.0],
+        intensities=[0.5, 0.9],
+        rt_offset=0.1,
+        window_width=2.0,
+    )
+    dataset._accumulate_scan(
+        prec_to_spec,
+        key,
+        "scans",
+        "rts",
+        mzs=[102.0],
+        intensities=[0.3],
+        rt_offset=0.2,
+        window_width=999.0,
+    )
+
+    entry = prec_to_spec[key]
+    assert entry["window_width"] == 2.0
+    assert entry["scans"] == [
+        [(100.0, 0.5), (101.0, 0.9)],
+        [(102.0, 0.3)],
+    ]
+    assert entry["rts"] == [0.1, 0.2]
+
+
+def test_unique_stems(tmp_path):
+    paths = [
+        tmp_path / "test.mgf",
+        tmp_path / "test.mgf",
+        tmp_path / "test.mgf",
+    ]
+    stems = _unique_stems(paths)
+    assert stems == ["test", "test_1", "test_2"]
+
+
+def test_lance_loading(mgf_small, tmp_path):
+    dataset = DeNovoDataModule(
+        test_paths=[mgf_small],
+        lance_dir=tmp_path,
+    )
+    dataset.setup(None)
+
+    lance_path = tmp_path / "test.lance"
+    load_dataset = DeNovoDataModule(
+        test_paths=[lance_path],
+        lance_dir=tmp_path,
+    )
+
+    load_dataset.setup(annotated=False, stage="test")
+    assert load_dataset.test_dataset is not None
+
+
+def test_missing_ms1_warning(caplog):
+    dataset = DeNovoDataModule(
+        lance_dir=None,
+        test_paths=[],
+        casanovo=False,
+        max_charge=2,
+    )
+
+    dataset._get_centers = lambda _: (
+        {},  # f_to_mzrt_to_pep
+        0,  # max_mz
+        10,  # window_size
+        1,  # cycle_time
+    )
+
+    dataset._extract_spectra = lambda *args: {
+        (500.0, 100.0, 1): {
+            "scans": [[(100.0, 200.0)]],
+            "rts": [0.0],
+            "window_width": 10.0,
+            "center_scan_id": "scan1",
+        },
+        (600.0, 200.0, 1): {
+            "scans": [[(100.0, 200.0)]],
+            "rts": [0.0],
+            "window_width": 10.0,
+            "center_scan_id": "scan2",
+        },
+    }
+
+    with caplog.at_level(logging.WARNING):
+        dataset._dia_to_dataframe("test.mzML", annotated=False, mode="test")
+
+    assert (
+        "2 spectra were skipped due to missing MS1 or MS2 scans" in caplog.text
+    )
+
+
+def test_get_centers_no_ms1(mzml_small_ms1, monkeypatch):
+    dataset = DeNovoDataModule(
+        lance_dir=None,
+        test_paths=[mzml_small_ms1],
+        casanovo=False,
+        max_charge=2,
+    )
+
+    ms2_spec = {
+        "ms level": 2,
+        "scanList": {
+            "scan": [
+                {
+                    "scan start time": pyteomics.auxiliary.unitfloat(
+                        1.0, "second"
+                    )
+                }
+            ]
+        },
+        "precursorList": {
+            "precursor": [
+                {
+                    "isolationWindow": {
+                        "isolation window target m/z": 500.0,
+                        "isolation window lower offset": 10.0,
+                        "isolation window upper offset": 10.0,
+                    }
+                }
+            ]
+        },
+    }
+
+    class MockReader:
+        def __enter__(self):
+            return iter([ms2_spec])
+
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr(
+        pyteomics.mzml,
+        "read",
+        lambda *args, **kwargs: MockReader(),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="does not contain at least two MS1 scans for DIA extraction",
+    ):
+        dataset._get_centers(mzml_small_ms1)
+
+
+def test_get_centers_no_ms2(mzml_small_ms1, monkeypatch):
+    dataset = DeNovoDataModule(
+        lance_dir=None,
+        test_paths=[mzml_small_ms1],
+        casanovo=False,
+        max_charge=2,
+    )
+
+    ms1_spec_1 = {
+        "ms level": 1,
+        "scanList": {
+            "scan": [
+                {
+                    "scan start time": pyteomics.auxiliary.unitfloat(
+                        1.0, "second"
+                    )
+                }
+            ]
+        },
+    }
+
+    ms1_spec_2 = {
+        "ms level": 1,
+        "scanList": {
+            "scan": [
+                {
+                    "scan start time": pyteomics.auxiliary.unitfloat(
+                        1.0, "second"
+                    )
+                }
+            ]
+        },
+    }
+
+    class MockReader:
+        def __enter__(self):
+            return iter([ms1_spec_1, ms1_spec_2])
+
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr(
+        pyteomics.mzml,
+        "read",
+        lambda *args, **kwargs: MockReader(),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="does not contain MS2 scans required",
+    ):
+        dataset._get_centers(mzml_small_ms1)
+
+
+def test_dia_to_dataframe_unannotated(mzml_small_ms1):
+    dataset = DeNovoDataModule(
+        lance_dir=None,
+        test_paths=[mzml_small_ms1],
+        casanovo=False,
+        max_charge=2,
+    )
+
+    dataset.setup(annotated=False, stage="test")
+    test_dataset = dataset.test_dataset
+
+    assert test_dataset[0]["precursor_charge"] == 1
+    assert test_dataset[1]["precursor_charge"] == 2
+
+    assert test_dataset[0]["precursor_mz"] == 678.0
+    assert test_dataset[1]["precursor_mz"] == 678.0
+
+    torch.testing.assert_close(
+        test_dataset[0]["intensity_array"],
+        test_dataset[1]["intensity_array"],
+    )
 
 
 def test_forward_reverse():
@@ -307,11 +706,11 @@ def test_version():
 )
 def test_is_valid_model(model_file, expectation, log_message, caplog):
     if expectation is None:
-        casanovo._is_valid_model(model_file, load_all_states=True)
+        shared_loading._is_valid_model(model_file, load_all_states=True)
         assert log_message in caplog.text
     else:
         with expectation:
-            casanovo._is_valid_model(model_file, load_all_states=True)
+            shared_loading._is_valid_model(model_file, load_all_states=True)
 
 
 @pytest.mark.skip(reason="Skipping due to Linux deadlock issue")
@@ -394,6 +793,7 @@ class MockRepo:
                 "casanovo_non-enzy.ckpt",
                 "v3.0.0.zip",
                 "v3.0.0.tar.gz",
+                "cascadia_orbitrap_v3-0-0.ckpt",
             ],
             "v3.1.0": ["v3.1.0.zip", "v3.1.0.tar.gz"],
             "v3.2.0": ["v3.2.0.zip", "v3.2.0.tar.gz"],
@@ -426,13 +826,15 @@ class MockResponseGet:
     def __init__(self):
         self.request_counter = 0
         self.is_ok = True
+        self.timeouts = []
 
     def raise_for_status(self):
         if not self.is_ok:
             raise requests.HTTPError
 
-    def __call__(self, url, stream=True, allow_redirects=True):
+    def __call__(self, url, stream=True, allow_redirects=True, timeout=None):
         self.request_counter += 1
+        self.timeouts.append(timeout)
         response = unittest.mock.MagicMock()
         response.raise_for_status = self.raise_for_status
         response.headers = {"Content-Length": str(len(self.file_content))}
@@ -445,8 +847,10 @@ class MockResponseHead:
         self.last_modified = None
         self.is_ok = True
         self.fail = False
+        self.timeouts = []
 
-    def __call__(self, url):
+    def __call__(self, url, timeout=None):
+        self.timeouts.append(timeout)
         if self.fail:
             raise requests.ConnectionError
 
@@ -460,13 +864,14 @@ class MockResponseHead:
 
 
 @pytest.mark.parametrize(
-    ("model_arg", "expected_filename"),
+    ("model_arg", "expected_filename", "ckpt_regex"),
     [
-        (None, "casanovo_orbitrap_v3-0-0.ckpt"),
-        ("timstof", "casanovo_timstof_v3-0-0.ckpt"),
+        (None, "casanovo_orbitrap_v3-0-0.ckpt", _CKPT_CASANOVO),
+        ("timstof", "casanovo_timstof_v3-0-0.ckpt", _CKPT_CASANOVO),
+        (None, "cascadia_orbitrap_v3-0-0.ckpt", _CKPT_CASCADIA),
     ],
 )
-def test_setup_model(monkeypatch, model_arg, expected_filename):
+def test_setup_model(monkeypatch, model_arg, expected_filename, ckpt_regex):
     test_releases = ["3.0.0", "3.0.999", "3.999.999"]
     mock_get = MockResponseGet()
     mock_github = functools.partial(MockGithub, test_releases)
@@ -483,8 +888,8 @@ def test_setup_model(monkeypatch, model_arg, expected_filename):
         filename = pathlib.Path(tmp_dir) / expected_filename
 
         assert not filename.is_file()
-        _, result_path = casanovo.setup_model(
-            model_arg, None, None, None, False
+        _, result_path = shared_loading.setup_model(
+            model_arg, None, None, None, False, ckpt_regex, version
         )
         assert result_path.resolve() == filename.resolve()
         assert filename.is_file()
@@ -492,7 +897,9 @@ def test_setup_model(monkeypatch, model_arg, expected_filename):
         os.remove(result_path)
 
         assert not filename.is_file()
-        _, result = casanovo.setup_model(None, None, None, None, True)
+        _, result = shared_loading.setup_model(
+            None, None, None, None, True, ckpt_regex, version
+        )
         assert result is None
         assert not filename.is_file()
         assert mock_get.request_counter == 1
@@ -514,8 +921,8 @@ def test_setup_model(monkeypatch, model_arg, expected_filename):
         cache_file_path = cache_file_dir / cache_file_name
 
         assert not cache_file_path.is_file()
-        _, result_path = casanovo.setup_model(
-            file_url, None, None, None, False
+        _, result_path = shared_loading.setup_model(
+            file_url, None, None, None, False, ckpt_regex, version
         )
         assert cache_file_path.is_file()
         assert result_path.resolve() == cache_file_path.resolve()
@@ -523,8 +930,8 @@ def test_setup_model(monkeypatch, model_arg, expected_filename):
         os.remove(result_path)
 
         assert not cache_file_path.is_file()
-        _, result_path = casanovo.setup_model(
-            file_url, None, None, None, False
+        _, result_path = shared_loading.setup_model(
+            file_url, None, None, None, False, ckpt_regex, version
         )
         assert cache_file_path.is_file()
         assert result_path.resolve() == cache_file_path.resolve()
@@ -542,14 +949,14 @@ def test_setup_model(monkeypatch, model_arg, expected_filename):
         mnk.setattr(requests, "get", mock_get)
 
         temp_file_path = temp_file.name
-        _, result = casanovo.setup_model(
-            temp_file_path, None, None, None, False
+        _, result = shared_loading.setup_model(
+            temp_file_path, None, None, None, False, ckpt_regex, version
         )
         assert mock_get.request_counter == 3
         assert result == pathlib.Path(temp_file_path)
 
-        _, result = casanovo.setup_model(
-            temp_file_path, None, None, None, True
+        _, result = shared_loading.setup_model(
+            temp_file_path, None, None, None, True, ckpt_regex, version
         )
         assert mock_get.request_counter == 3
         assert result == pathlib.Path(temp_file_path)
@@ -565,19 +972,23 @@ def test_setup_model(monkeypatch, model_arg, expected_filename):
         mnk.setattr(requests, "get", mock_get)
 
         with pytest.raises(ValueError):
-            casanovo.setup_model("FooBar", None, None, None, False)
+            shared_loading.setup_model(
+                "FooBar", None, None, None, False, ckpt_regex, version
+            )
 
         assert mock_get.request_counter == 3
 
         with pytest.raises(ValueError):
-            casanovo.setup_model("FooBar", None, None, None, False)
+            shared_loading.setup_model(
+                "FooBar", None, None, None, False, ckpt_regex, version
+            )
 
         assert mock_get.request_counter == 3
 
 
 @pytest.mark.parametrize("model_arg", [None, "timstof"])
 def test_rate_limit_exception(monkeypatch, model_arg):
-    def mock_get_model_weights(selector, cache_dir, casanovo_version):
+    def mock_get_model_weights(selector, cache_dir, casanovo_version, ckpt_re):
         raise github.RateLimitExceededException(403, "rate limit exceeded", {})
 
     with (
@@ -586,22 +997,29 @@ def test_rate_limit_exception(monkeypatch, model_arg):
     ):
         mnk.setattr(casanovo, "__version__", "3.0.0")
         mnk.setattr("appdirs.user_cache_dir", lambda n, a, opinion: tmp_dir)
-        mnk.setattr(casanovo, "_get_model_weights", mock_get_model_weights)
+        mnk.setattr(
+            shared_loading, "_get_model_weights", mock_get_model_weights
+        )
 
         with pytest.raises(
             PermissionError, match="GitHub API rate limit exceeded"
         ):
-            casanovo.setup_model(model_arg, None, None, None, False)
+            shared_loading.setup_model(
+                model_arg, None, None, None, False, _CKPT_CASANOVO, "3.0.0"
+            )
 
 
 @pytest.mark.parametrize(
-    "selector, expected_filename",
+    ("selector", "expected_filename", "ckpt_model"),
     [
-        ("orbitrap", "casanovo_orbitrap_v3-0-0.ckpt"),
-        ("timstof", "casanovo_timstof_v3-0-0.ckpt"),
+        ("orbitrap", "casanovo_orbitrap_v3-0-0.ckpt", _CKPT_CASANOVO),
+        ("timstof", "casanovo_timstof_v3-0-0.ckpt", _CKPT_CASANOVO),
+        ("orbitrap", "cascadia_orbitrap_v3-0-0.ckpt", _CKPT_CASCADIA),
     ],
 )
-def test_get_model_weights(monkeypatch, selector, expected_filename):
+def test_get_model_weights(
+    monkeypatch, selector, expected_filename, ckpt_model
+):
     test_releases = ["3.0.0", "3.0.999", "3.999.999"]
     mock_get = MockResponseGet()
     mock_github = functools.partial(MockGithub, test_releases)
@@ -625,14 +1043,14 @@ def test_get_model_weights(monkeypatch, selector, expected_filename):
             tmp_path = pathlib.Path(tmp_dir)
             filename = tmp_path / expected_filename
             assert not filename.is_file()
-            result_path = casanovo._get_model_weights(
-                selector, tmp_path, version_tup
+            result_path = shared_loading._get_model_weights(
+                selector, tmp_path, version_tup, ckpt_model
             )
             assert result_path == filename
             assert filename.is_file()
             # Second call should use cache, no extra download.
-            result_path = casanovo._get_model_weights(
-                selector, tmp_path, version_tup
+            result_path = shared_loading._get_model_weights(
+                selector, tmp_path, version_tup, ckpt_model
             )
             assert result_path == filename
 
@@ -651,10 +1069,11 @@ def test_get_model_weights(monkeypatch, selector, expected_filename):
             mnk.setattr(github, "Github", mock_github)
             mnk.setattr(requests, "get", mock_get)
             with pytest.raises(ValueError):
-                casanovo._get_model_weights(
+                shared_loading._get_model_weights(
                     selector,
                     pathlib.Path(tmp_dir),
                     version_tup,
+                    ckpt_model,
                 )
 
     # Test GitHub API rate limit.
@@ -672,11 +1091,57 @@ def test_get_model_weights(monkeypatch, selector, expected_filename):
         mnk.setattr(requests, "get", mock_get)
         mock_get.request_counter = 0
         with pytest.raises(github.RateLimitExceededException):
-            casanovo._get_model_weights(
-                selector, pathlib.Path(tmp_dir), (3, 0, 0)
+            shared_loading._get_model_weights(
+                selector, pathlib.Path(tmp_dir), (3, 0, 0), ckpt_model
             )
 
         assert mock_get.request_counter == 0
+
+
+def test_get_model_weights_unknown_selector(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        github,
+        "Github",
+        lambda *a, **kw: MockGithub(
+            releases={
+                "v4.0.0": [
+                    "casanovo_orbitrap_v4-0-0.ckpt",
+                    "casanovo_timstof_v4-0-0.ckpt",
+                ]
+            }
+        ),
+    )
+
+    with pytest.raises(ValueError, match="Unknown model selector"):
+        shared_loading._get_model_weights(
+            selector="foobar",
+            cache_dir=tmp_path,
+            casanovo_version=(4, 0, 0),
+            ckpt_regex=_CKPT_CASANOVO,
+        )
+
+
+def test_get_model_weights_no_compatible_version(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        github,
+        "Github",
+        lambda *a, **kw: MockGithub(
+            releases={
+                "v3.0.0": ["casanovo_orbitrap_v3-0-0.ckpt"],
+            }
+        ),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"No compatible 'orbitrap' checkpoint found for Casanovo 99\.0\.0",
+    ):
+        shared_loading._get_model_weights(
+            selector="orbitrap",
+            cache_dir=tmp_path,
+            casanovo_version=(99, 0, 0),
+            ckpt_regex=_CKPT_CASANOVO,
+        )
 
 
 @pytest.mark.parametrize(
@@ -698,7 +1163,7 @@ def test_get_model_weights(monkeypatch, selector, expected_filename):
     ],
 )
 def test_resolve_selector_success(selector, candidates, expected):
-    assert casanovo._resolve_selector(selector, candidates) == expected
+    assert shared_loading._resolve_selector(selector, candidates) == expected
 
 
 @pytest.mark.parametrize(
@@ -715,38 +1180,61 @@ def test_resolve_selector_success(selector, candidates, expected):
 )
 def test_resolve_selector_failure(selector, candidates):
     with pytest.raises(ValueError):
-        casanovo._resolve_selector(selector, candidates)
+        shared_loading._resolve_selector(selector, candidates)
 
 
 @pytest.mark.parametrize(
-    "filename, expected",
+    ("filename", "expected", "ckpt_regex"),
     [
-        ("casanovo_orbitrap_v5-0-0.ckpt", ("orbitrap", (5, 0, 0))),
-        ("casanovo_timstof_v5-2-0.ckpt", ("timstof", (5, 2, 0))),
-        ("casanovo_orbitrap-tmt_v6-0-1.ckpt", ("orbitrap-tmt", (6, 0, 1))),
+        (
+            "casanovo_orbitrap_v5-0-0.ckpt",
+            ("orbitrap", (5, 0, 0)),
+            _CKPT_CASANOVO,
+        ),
+        (
+            "casanovo_timstof_v5-2-0.ckpt",
+            ("timstof", (5, 2, 0)),
+            _CKPT_CASANOVO,
+        ),
+        (
+            "casanovo_orbitrap-tmt_v6-0-1.ckpt",
+            ("orbitrap-tmt", (6, 0, 1)),
+            _CKPT_CASANOVO,
+        ),
         # Path prefix is stripped correctly
-        ("/some/dir/casanovo_orbitrap_v3-0-0.ckpt", ("orbitrap", (3, 0, 0))),
-        ("casanovo_Orbitrap_v3-0-0.ckpt", ("orbitrap", (3, 0, 0))),
+        (
+            "/some/dir/casanovo_orbitrap_v3-0-0.ckpt",
+            ("orbitrap", (3, 0, 0)),
+            _CKPT_CASANOVO,
+        ),
+        (
+            "casanovo_Orbitrap_v3-0-0.ckpt",
+            ("orbitrap", (3, 0, 0)),
+            _CKPT_CASANOVO,
+        ),
     ],
 )
-def test_parse_ckpt_valid(filename, expected):
-    assert casanovo._parse_ckpt(filename) == expected
+def test_parse_ckpt_valid(filename, expected, ckpt_regex):
+    assert shared_loading._parse_ckpt(filename, ckpt_regex) == expected
 
 
 @pytest.mark.parametrize(
-    "filename",
+    ("filename", "ckpt_regex"),
     [
-        "casanovo_massivekb.ckpt",  # old format, no version
-        "casanovo_timstof.ckpt",  # old format, no version
-        "casanovo_non-enzy.checkpt",  # wrong extension
-        "casanovo__v3-0-0.ckpt",  # empty model ID
-        "casanovo_orbitrap_v3.0.0.ckpt",  # dots instead of dashes in version
-        "v3.0.0.zip",
-        "model.ckpt",
+        ("casanovo_massivekb.ckpt", _CKPT_CASANOVO),  # old format, no version
+        ("casanovo_timstof.ckpt", _CKPT_CASANOVO),  # old format, no version
+        ("casanovo_non-enzy.checkpt", _CKPT_CASANOVO),  # wrong extension
+        ("casanovo__v3-0-0.ckpt", _CKPT_CASANOVO),  # empty model ID
+        (
+            "casanovo_orbitrap_v3.0.0.ckpt",
+            _CKPT_CASANOVO,
+        ),  # dots instead of dashes in version
+        ("v3.0.0.zip", _CKPT_CASANOVO),
+        ("model.ckpt", _CKPT_CASANOVO),
     ],
 )
-def test_parse_ckpt_invalid(filename):
-    assert casanovo._parse_ckpt(filename) is None
+def test_parse_ckpt_invalid(filename, ckpt_regex):
+    assert shared_loading._parse_ckpt(filename, ckpt_regex) is None
 
 
 def test_best_ckpt_no_cross_family():
@@ -754,7 +1242,7 @@ def test_best_ckpt_no_cross_family():
     # Caller is responsible for pre-filtering by family; _best_ckpt only
     # sees one family's checkpoints. Confirm it returns None rather than
     # picking something from a different family if the list is empty.
-    assert casanovo._best_ckpt([], (4, 3, 2)) is None
+    assert shared_loading._best_ckpt([], (4, 3, 2)) is None
 
 
 def test_get_weights_from_url(monkeypatch):
@@ -777,22 +1265,32 @@ def test_get_weights_from_url(monkeypatch):
 
         # Test downloading and caching the file
         assert not cache_file_path.is_file()
-        result_path = casanovo._get_weights_from_url(file_url, cache_dir)
+        result_path = shared_loading._get_weights_from_url(file_url, cache_dir)
         assert cache_file_path.is_file()
         assert result_path.resolve() == cache_file_path.resolve()
         assert mock_get.request_counter == 1
+        assert mock_get.timeouts == [
+            shared_loading._MODEL_WEIGHT_REQUEST_TIMEOUT
+        ]
 
         # Test that cached file is used
-        result_path = casanovo._get_weights_from_url(file_url, cache_dir)
+        result_path = shared_loading._get_weights_from_url(file_url, cache_dir)
         assert result_path.resolve() == cache_file_path.resolve()
         assert mock_get.request_counter == 1
+        assert mock_head.timeouts == [
+            shared_loading._MODEL_WEIGHT_REQUEST_TIMEOUT
+        ]
 
         # Test force downloading the file
-        result_path = casanovo._get_weights_from_url(
+        result_path = shared_loading._get_weights_from_url(
             file_url, cache_dir, force_download=True
         )
         assert result_path.resolve() == cache_file_path.resolve()
         assert mock_get.request_counter == 2
+        assert (
+            mock_get.timeouts[-1]
+            == shared_loading._MODEL_WEIGHT_REQUEST_TIMEOUT
+        )
 
         # Test that file is re-downloaded if last modified is newer than
         # file last modified
@@ -801,7 +1299,7 @@ def test_get_weights_from_url(monkeypatch):
         mock_head.last_modified = (
             curr_utc + datetime.timedelta(days=365.0)
         ).strftime("%a, %d %b %Y %H:%M:%S GMT")
-        result_path = casanovo._get_weights_from_url(file_url, cache_dir)
+        result_path = shared_loading._get_weights_from_url(file_url, cache_dir)
         assert result_path.resolve() == cache_file_path.resolve()
         assert mock_get.request_counter == 3
 
@@ -809,14 +1307,14 @@ def test_get_weights_from_url(monkeypatch):
         mock_head.last_modified = (
             curr_utc - datetime.timedelta(days=365.0)
         ).strftime("%a, %d %b %Y %H:%M:%S GMT")
-        result_path = casanovo._get_weights_from_url(file_url, cache_dir)
+        result_path = shared_loading._get_weights_from_url(file_url, cache_dir)
         assert result_path.resolve() == cache_file_path.resolve()
         assert mock_get.request_counter == 3
 
         # Test that error is raised if file get response is not OK
         mock_get.is_ok = False
         with pytest.raises(requests.HTTPError):
-            casanovo._get_weights_from_url(
+            shared_loading._get_weights_from_url(
                 file_url, cache_dir, force_download=True
             )
         mock_get.is_ok = True
@@ -828,14 +1326,14 @@ def test_get_weights_from_url(monkeypatch):
         mock_head.last_modified = (
             curr_utc + datetime.timedelta(days=365.0)
         ).strftime("%a, %d %b %Y %H:%M:%S GMT")
-        result_path = casanovo._get_weights_from_url(file_url, cache_dir)
+        result_path = shared_loading._get_weights_from_url(file_url, cache_dir)
         assert result_path.resolve() == cache_file_path.resolve()
         assert mock_get.request_counter == 4
         mock_head.is_ok = True
 
         # Test that cached file is used if head request fails
         mock_head.fail = True
-        result_path = casanovo._get_weights_from_url(file_url, cache_dir)
+        result_path = shared_loading._get_weights_from_url(file_url, cache_dir)
         assert result_path.resolve() == cache_file_path.resolve()
         assert mock_get.request_counter == 4
         mock_head.fail = False
@@ -843,12 +1341,13 @@ def test_get_weights_from_url(monkeypatch):
         # Test invalid URL
         with pytest.raises(ValueError):
             bad_url = "foobar"
-            casanovo._get_weights_from_url(bad_url, cache_dir)
+            shared_loading._get_weights_from_url(bad_url, cache_dir)
 
 
 def test_is_valid_url():
-    assert casanovo._is_valid_url("https://www.washington.edu/")
-    assert not casanovo._is_valid_url("foobar")
+    assert shared_loading._is_valid_url("https://www.washington.edu/")
+    assert not shared_loading._is_valid_url("foobar")
+    assert not shared_loading._is_valid_url("http://[invalid")
 
 
 @pytest.mark.parametrize(
@@ -1127,29 +1626,29 @@ def test_digest_fasta_mods(tiny_fasta_file):
     # 1 modification allowed
     # fixed: C+57.02146
     # variable: 1M+15.994915,1N+0.984016,1Q+0.984016
-    # nterm: 1X+42.010565,1X+43.005814,1X-17.026549,1X+25.980265
+    # nterm: 1X+42.010565,1X+43.005814,1X-17.026549,1X+25.979265
     expected = np.array(
         [
             697.37586,  # -17.027ATSIPAR
             714.40241,  # ATSIPAR
             717.34797,  # -17.027VTLSC+57.021R
             734.37452,  # VTLSC+57.021R
-            740.3827,  # +43.006-17.027ATSIPAR
+            740.3817,  # +43.006-17.027ATSIPAR
             756.41297,  # +42.011ATSIPAR
             757.40821,  # +43.006ATSIPAR
-            760.35474,  # +43.006-17.027VTLSC+57.021R
+            760.35374,  # +43.006-17.027VTLSC+57.021R
             776.38502,  # +42.011VTLSC+57.021R
             777.38032,  # +43.006VTLSC+57.021R
             975.53889,  # -17.027LLIYGASTR
             992.5655,  # LLIYGASTR
-            1018.54572,  # +43.006-17.027LLIYGASTR
+            1018.54472,  # +43.006-17.027LLIYGASTR
             1034.57599,  # +42.011LLIYGASTR
             1035.57123,  # +43.006LLIYGASTR
             1923.96125,  # -17.027EIVMTQSPPTLSLSPGER
             1940.98774,  # EIVMTQSPPTLSLSPGER
             1941.97175,  # EIVMTQ+0.984SPPTLSLSPGER
             1956.98261,  # EIVM+15.995TQSPPTLSLSPGER
-            1966.96808,  # +43.006-17.027EIVMTQSPPTLSLSPGER
+            1966.96708,  # +43.006-17.027EIVMTQSPPTLSLSPGER
             1982.99836,  # +42.011EIVMTQSPPTLSLSPGER
             1983.99372,  # +43.006EIVMTQSPPTLSLSPGER
             2323.26496,  # -17.027MEAPAQLLFLLLLWLPDTTR
@@ -1157,8 +1656,8 @@ def test_digest_fasta_mods(tiny_fasta_file):
             2340.29157,  # MEAPAQLLFLLLLWLPDTTR
             2341.27546,  # MEAPAQ+0.984LLFLLLLWLPDTTR
             2356.28644,  # M+15.995EAPAQLLFLLLLWLPDTTR
-            2366.2718,  # +43.006-17.027MEAPAQLLFLLLLWLPDTTR
-            2382.26667,  # +43.006-17.027M+15.995EAPAQLLFLLLLWLPDTTR
+            2366.2708,  # +43.006-17.027MEAPAQLLFLLLLWLPDTTR
+            2382.26567,  # +43.006-17.027M+15.995EAPAQLLFLLLLWLPDTTR
             2382.30207,  # +42.011MEAPAQLLFLLLLWLPDTTR
             2383.29743,  # +43.006MEAPAQLLFLLLLWLPDTTR
             2398.29694,  # +42.011M+15.995EAPAQLLFLLLLWLPDTTR
@@ -1169,7 +1668,7 @@ def test_digest_fasta_mods(tiny_fasta_file):
             2469.19245,  # ASQSVSSSYLTWYQQ+0.984KPGQAPR
             2469.19245,  # ASQ+0.984SVSSSYLTWYQQKPGQAPR
             2469.19245,  # ASQSVSSSYLTWYQQKPGQ+0.984APR
-            2494.18879,  # +43.006-17.027ASQSVSSSYLTWYQQKPGQAPR
+            2494.18779,  # +43.006-17.027ASQSVSSSYLTWYQQKPGQAPR
             2510.21906,  # +42.011ASQSVSSSYLTWYQQKPGQAPR
             2511.21418,  # +43.006ASQSVSSSYLTWYQQKPGQAPR
             3789.66681,  # -17.027FSGSGSGTDFTLTISSLQPEDFAVYYC+57.021QQDYNLP
@@ -1178,7 +1677,7 @@ def test_digest_fasta_mods(tiny_fasta_file):
             3807.67707,  # FSGSGSGTDFTLTISSLQPEDFAVYYC+57.021QQDYN+0.984LP
             3807.67731,  # FSGSGSGTDFTLTISSLQPEDFAVYYC+57.021Q+0.984QDYNLP
             3807.67731,  # FSGSGSGTDFTLTISSLQPEDFAVYYC+57.021QQ+0.984DYNLP
-            3832.67365,  # +43.006-17.027FSGSGSGTDFTLTISSLQPEDFAVYYC+57.021QQDYNLP
+            3832.67265,  # +43.006-17.027FSGSGSGTDFTLTISSLQPEDFAVYYC+57.021QQDYNLP
             3848.70392,  # +42.011FSGSGSGTDFTLTISSLQPEDFAVYYC+57.021QQDYNLP
             3849.69904,  # +43.006FSGSGSGTDFTLTISSLQPEDFAVYYC+57.021QQDYNLP
         ]
@@ -2068,7 +2567,7 @@ def test_spectrum_id_mgf(mgf_small, tmp_path):
     mgf_small2 = tmp_path / "mgf_small2.mgf"
     shutil.copy(mgf_small, mgf_small2)
     data_module = DeNovoDataModule(
-        lance_dir=tmp_path.name,
+        lance_dir=str(tmp_path),
         train_paths=[mgf_small, mgf_small2],
         valid_paths=[mgf_small, mgf_small2],
         test_paths=[mgf_small, mgf_small2],
@@ -2105,7 +2604,7 @@ def test_log_training_set_size(mgf_small, tmp_path, caplog):
     mgf_small2 = tmp_path / "mgf_small2.mgf"
     shutil.copy(mgf_small, mgf_small2)
     data_module = DeNovoDataModule(
-        lance_dir=tmp_path.name,
+        lance_dir=str(tmp_path),
         train_paths=[mgf_small, mgf_small2],
         valid_paths=[mgf_small],
         min_peaks=0,
@@ -2129,7 +2628,7 @@ def test_log_training_set_size_shuffled(mgf_small, tmp_path, caplog):
     mgf_small2 = tmp_path / "mgf_small2.mgf"
     shutil.copy(mgf_small, mgf_small2)
     data_module = DeNovoDataModule(
-        lance_dir=tmp_path.name,
+        lance_dir=str(tmp_path),
         train_paths=[mgf_small, mgf_small2],
         valid_paths=[mgf_small],
         min_peaks=0,
@@ -2153,7 +2652,7 @@ def test_spectrum_id_mzml(mzml_small, tmp_path):
     mzml_small2 = tmp_path / "mzml_small2.mzml"
     shutil.copy(mzml_small, mzml_small2)
     data_module = DeNovoDataModule(
-        lance_dir=tmp_path.name,
+        lance_dir=str(tmp_path),
         test_paths=[mzml_small, mzml_small2],
         min_peaks=0,
         shuffle=False,
@@ -2362,15 +2861,15 @@ def test_check_dir(tmp_path):
 def test_setup_output(tmp_path, monkeypatch):
     with monkeypatch.context() as mnk:
         mnk.setattr(pathlib.Path, "cwd", lambda: tmp_path)
-        output_path, output_root = casanovo._setup_output(
-            None, None, False, "info"
+        output_path, output_root = shared_loading._setup_output(
+            None, None, False, "info", "casanovo"
         )
         assert output_path.resolve() == tmp_path.resolve()
         assert re.fullmatch(r"casanovo_\d+", output_root) is not None
 
         target_path = tmp_path / "foo"
-        output_path, output_root = casanovo._setup_output(
-            str(target_path), "bar", False, "info"
+        output_path, output_root = shared_loading._setup_output(
+            str(target_path), "bar", False, "info", "casanovo"
         )
 
         assert output_path.resolve() == target_path.resolve()
@@ -2392,7 +2891,7 @@ def test_spectrum_preprocessing(tmp_path, mgf_small):
     # One spectrum removed with too few peaks.
     total_spectra = 1
     dataloader = DeNovoDataModule(
-        tmp_path.name,
+        str(tmp_path),
         test_paths=str(mgf_small),
         min_peaks=min_peaks,
         max_peaks=max_peaks,
@@ -2414,7 +2913,7 @@ def test_spectrum_preprocessing(tmp_path, mgf_small):
     # All spectra retained.
     total_spectra = 2
     dataloader = DeNovoDataModule(
-        tmp_path.name,
+        str(tmp_path),
         test_paths=str(mgf_small),
         min_peaks=min_peaks,
         max_peaks=max_peaks,
@@ -2437,7 +2936,7 @@ def test_spectrum_preprocessing(tmp_path, mgf_small):
     # One spectrum removed with too high charge.
     total_spectra = 1
     dataloader = DeNovoDataModule(
-        tmp_path.name,
+        str(tmp_path),
         test_paths=str(mgf_small),
         min_peaks=min_peaks,
         max_peaks=max_peaks,
@@ -2452,6 +2951,71 @@ def test_spectrum_preprocessing(tmp_path, mgf_small):
     for spec in dataloader.test_dataset:
         assert spec["precursor_charge"] <= max_charge
     max_charge = 4
+
+
+def test_predict_step_counts_missing(tiny_config):
+    config = Config(tiny_config)
+    model = Spec2Pep(
+        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
+            residues=config.residues
+        ),
+    )
+    # One spectrum gets a prediction; the other returns no valid peptide.
+    model.forward = unittest.mock.MagicMock(
+        return_value=[[(0.9, np.array([0.9]), "PEPK")], []]
+    )
+    batch = {
+        "peak_file": ["a.mgf", "a.mgf"],
+        "scan_id": ["index=0", "index=1"],
+        "precursor_charge": torch.tensor([2, 2]),
+        "precursor_mz": torch.tensor([100.0, 200.0]),
+    }
+    predictions = model.predict_step(batch)
+    assert len(predictions) == 1
+    assert model.n_missing_predictions == 1
+    model.on_predict_start()
+    assert model.n_missing_predictions == 0
+
+
+def test_on_predict_epoch_end_aggregates(tiny_config):
+    config = Config(tiny_config)
+    model = Spec2Pep(
+        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
+            residues=config.residues
+        ),
+    )
+    # Local counts of 2 and 3 from two processes are summed.
+    model.all_gather = lambda x: x.new_tensor([2, 3])
+    model.n_missing_predictions = 2
+    model.on_predict_epoch_end()
+    assert model.n_missing_predictions == 5
+
+
+def test_log_annotate_report_missing_predictions(monkeypatch):
+    mock_logger = unittest.mock.MagicMock()
+    monkeypatch.setattr("casanovo.utils.logger", mock_logger)
+    monkeypatch.setattr(utils, "log_run_report", lambda **_: None)
+    utils.log_annotate_report([], n_missing_predictions=4)
+    calls = [
+        c
+        for c in mock_logger.info.call_args_list
+        if "did not receive a prediction" in c[0][0]
+    ]
+    assert calls and calls[0][0][1] == 4
+
+    # Positional score_bins callers still bind correctly, not to the
+    # keyword-only n_missing_predictions (which would otherwise make
+    # the missing-prediction message fire for a positional argument).
+    mock_logger.reset_mock()
+    utils.log_annotate_report([], None, None, [0.5])
+    # An empty report still warns that no predictions were logged.
+    mock_logger.warning.assert_called_once()
+    missing_calls = [
+        c
+        for c in mock_logger.info.call_args_list
+        if "did not receive a prediction" in c[0][0]
+    ]
+    assert not missing_calls
 
 
 def test_finish_beams(tiny_config):
@@ -2680,12 +3244,16 @@ def test_cache_finished_beams(tiny_config):
     model._batch_size = batch
     model._beam_size = beam
 
-    scores = torch.zeros(
-        (beam, length, len(model.tokenizer) + 1), device=device
-    )
+    vocab = len(model.tokenizer) + 1
+    scores = torch.zeros((beam, length, vocab), device=device)
     tokens = torch.zeros((beam, length), dtype=torch.int64, device=device)
 
-    pred_cache = collections.OrderedDict((i, []) for i in range(batch))
+    cache_tokens = torch.full(
+        (batch, beam, length, length), 0, dtype=torch.int32, device=device
+    )
+    cache_scores = torch.full(
+        (batch, beam, length, length), 0.0, dtype=scores.dtype, device=device
+    )
 
     true_tok = model.tokenizer.tokenize("PEPR")[0]
     tokens[1, : step + 1] = true_tok
@@ -2695,13 +3263,17 @@ def test_cache_finished_beams(tiny_config):
     discarded = torch.tensor([False, False, False, False], device=device)
 
     model._cache_finished_beams(
-        tokens, scores, step, finished & ~discarded, pred_cache
+        tokens,
+        scores,
+        step,
+        finished & ~discarded,
+        cache_tokens,
+        cache_scores,
     )
 
-    cached = [
-        pep for (_, _, _, pep) in pred_cache[0] if torch.equal(pep, true_tok)
-    ]
-    assert len(cached) == 1
+    # Valid slots have non-zero raw probabilities; unwritten slots are 0.
+    assert cache_scores[0, 1, step].any()
+    assert torch.equal(cache_tokens[0, 1, step, : step + 1], true_tok)
 
 
 def test_get_top_peptide_ranking(tiny_config):
@@ -2712,20 +3284,29 @@ def test_get_top_peptide_ranking(tiny_config):
         )
     )
 
-    cache = collections.OrderedDict({0: []})
+    batch = 1
+    beam = 3
+    length = 10
+    step = 3
+    device = model.device
 
-    heapq.heappush(
-        cache[0], (0.93, 0.1, [0.93] * 4, model.tokenizer.tokenize("PEPY")[0])
+    cache_tokens = torch.full(
+        (batch, beam, length, length), 0, dtype=torch.int32, device=device
     )
-    heapq.heappush(
-        cache[0], (0.95, 0.2, [0.95] * 4, model.tokenizer.tokenize("PEPK")[0])
-    )
-    heapq.heappush(
-        cache[0], (0.94, 0.3, [0.94] * 4, model.tokenizer.tokenize("PEPP")[0])
+    cache_scores = torch.full(
+        (batch, beam, length, length), 0.0, dtype=torch.float32, device=device
     )
 
-    result = next(model._get_top_peptide(cache))
-    assert result[0][-1] == "PEPK"
+    seqs = ["PEPY", "PEPK", "PEPP"]
+    raw_probs = [0.93, 0.95, 0.94]
+    for b, (seq, raw) in enumerate(zip(seqs, raw_probs)):
+        toks = model.tokenizer.tokenize(seq)[0]
+        n_toks = toks.shape[0]
+        cache_tokens[0, b, step, :n_toks] = toks
+        cache_scores[0, b, step, :n_toks] = raw
+
+    result = next(model._get_top_peptide(cache_tokens, cache_scores))
+    assert result[0][2] == "PEPK"
 
 
 @pytest.mark.parametrize("topk", [1, 2, 3])
@@ -2738,15 +3319,27 @@ def test_get_top_peptide_multiple(topk, tiny_config):
         ),
     )
 
-    cache = collections.OrderedDict({0: []})
-    cache_items = [(0.9, "PEPY"), (0.8, "PEPK"), (0.7, "PEPP")]
-    for score, seq in cache_items:
-        heapq.heappush(
-            cache[0],
-            (score, 0.0, [score] * 3, model.tokenizer.tokenize(seq)[0]),
-        )
+    batch = 1
+    beam = 3
+    length = 10
+    step = 3
+    device = model.device
 
-    result = next(model._get_top_peptide(cache))
+    cache_tokens = torch.full(
+        (batch, beam, length, length), 0, dtype=torch.int32, device=device
+    )
+    cache_scores = torch.full(
+        (batch, beam, length, length), 0.0, dtype=torch.float32, device=device
+    )
+
+    cache_items = [(0.9, "PEPY"), (0.8, "PEPK"), (0.7, "PEPP")]
+    for b, (score, seq) in enumerate(cache_items):
+        toks = model.tokenizer.tokenize(seq)[0]
+        n_toks = toks.shape[0]
+        cache_tokens[0, b, step, :n_toks] = toks
+        cache_scores[0, b, step, :n_toks] = score
+
+    result = next(model._get_top_peptide(cache_tokens, cache_scores))
     assert len(result) == topk
     for i in range(topk):
         assert result[i][2] == cache_items[i][1]
@@ -2763,18 +3356,25 @@ def test_get_top_peptide_reverse(reverse, tiny_config):
 
     model.tokenizer.reverse = reverse
 
-    cache = {
-        0: [
-            (
-                1.0,
-                0.42,
-                np.array([1.0, 0.0]),
-                model.tokenizer.tokenize("PE")[0],
-            )
-        ]
-    }
+    batch = 1
+    beam = 1
+    length = 10
+    step = 1
+    device = model.device
 
-    result = list(model._get_top_peptide(cache))
+    cache_tokens = torch.full(
+        (batch, beam, length, length), 0, dtype=torch.int32, device=device
+    )
+    cache_scores = torch.full(
+        (batch, beam, length, length), 0.0, dtype=torch.float32, device=device
+    )
+
+    toks = model.tokenizer.tokenize("PE")[0]
+    n_toks = toks.shape[0]
+    cache_tokens[0, 0, step, :n_toks] = toks
+    cache_scores[0, 0, step, :n_toks] = 1.0
+
+    result = list(model._get_top_peptide(cache_tokens, cache_scores))
 
     assert len(result) == 1
     assert len(result[0]) == 1
@@ -2866,20 +3466,30 @@ def test_duplicate_peptide_scores(tiny_config):
         1, vocab, (batch * beam, step), device=device
     )
 
-    pred_cache = collections.OrderedDict((i, []) for i in range(batch))
+    cache_tokens = torch.full(
+        (batch, beam, length, length), 0, dtype=torch.int32, device=device
+    )
+    cache_scores = torch.full(
+        (batch, beam, length, length), 0.0, dtype=scores.dtype, device=device
+    )
 
     model._cache_finished_beams(
         tokens,
         scores,
         step,
         torch.ones(batch * beam, dtype=torch.bool, device=device),
-        pred_cache,
+        cache_tokens,
+        cache_scores,
     )
 
-    for _, preds in pred_cache.items():
-        assert len(preds) == beam
-        vals = [p[0] for p in preds]
-        assert np.allclose(vals, vals[0])
+    # All beams used identical scores, so every cached candidate should have
+    # the same peptide score.
+    for i in range(batch):
+        cached_scores = cache_scores[i, :, step, : step + 1]
+        cached_mask = cached_scores.any(dim=-1)
+        vals = cached_scores[cached_mask].sum(dim=-1)
+        assert cached_mask.sum() == beam
+        assert torch.allclose(vals, vals[0])
 
 
 class MiniTok:
@@ -3028,7 +3638,8 @@ def test_mgf_scan_alias_scan_field(tmp_path):
 
     mgf_file = tmp_path / "alias_scan.mgf"
     mgf_file.write_text(
-        "BEGIN IONS\nSCAN=99\nPEPMASS=400.2\nCHARGE=2+\n200.0 1.0\nEND IONS\n"
+        "BEGIN IONS\nSCAN=99\nPEPMASS=400.2\nCHARGE=2+\n200.0 1.0\nEND IONS\n",
+        encoding="utf-8",
     )
     result = dict(_build_mgf_scan_index(str(mgf_file)))
     assert result == {"index=0": "99"}
@@ -3043,7 +3654,8 @@ def test_mgf_scan_alias_scan_id_field(tmp_path):
 
     mgf_file = tmp_path / "alias_scan_id.mgf"
     mgf_file.write_text(
-        "BEGIN IONS\nSCAN ID=42\nPEPMASS=400.2\nCHARGE=2+\n200.0 1.0\nEND IONS\n"
+        "BEGIN IONS\nSCAN ID=42\nPEPMASS=400.2\nCHARGE=2+\n200.0 1.0\nEND IONS\n",
+        encoding="utf-8",
     )
     result = dict(_build_mgf_scan_index(str(mgf_file)))
     assert result == {"index=0": "42"}
@@ -3057,7 +3669,8 @@ def test_scan_num_in_mztab_spectra_ref(tmp_path):
     # Create a minimal MGF with SCANS=17 for the first spectrum.
     mgf_file = tmp_path / "test.mgf"
     mgf_file.write_text(
-        "BEGIN IONS\nSCANS=17\nPEPMASS=400.2\nCHARGE=2+\n200.0 1.0\nEND IONS\n"
+        "BEGIN IONS\nSCANS=17\nPEPMASS=400.2\nCHARGE=2+\n200.0 1.0\nEND IONS\n",
+        encoding="utf-8",
     )
 
     results_path = str(tmp_path / "results.mztab")
@@ -3200,7 +3813,7 @@ def test_data_module_per_file_validation(mgf_small, tmp_path):
     mgf_small2 = tmp_path / "mgf_small2.mgf"
     shutil.copy(mgf_small, mgf_small2)
     data_module = DeNovoDataModule(
-        lance_dir=tmp_path.name,
+        lance_dir=str(tmp_path),
         valid_paths=[mgf_small, mgf_small2],
         tracking_paths=[mgf_small],
         min_peaks=0,
@@ -3259,7 +3872,9 @@ def test_validation_step_logs_per_file():
 
 def test_train_cli_tracking_peak_path(tmp_path, mgf_small, monkeypatch):
     """-t/--tracking_peak_path CLI option is forwarded to ModelRunner.train()."""
-    from casanovo.denovo.model_runner import ModelRunner as _ModelRunner
+    from casanovo.denovo.model_runner import (
+        ModelRunner as _ModelRunner,
+    )
 
     captured = {}
 
@@ -3274,7 +3889,7 @@ def test_train_cli_tracking_peak_path(tmp_path, mgf_small, monkeypatch):
     monkeypatch.setattr(
         casanovo, "setup_model", lambda *a, **kw: (Config(), None)
     )
-    monkeypatch.setattr(utils, "log_system_info", lambda: None)
+    monkeypatch.setattr(utils, "log_system_info", lambda *a, **kw: None)
     monkeypatch.setattr(utils, "log_run_report", lambda **kw: None)
 
     result = click.testing.CliRunner().invoke(
@@ -3283,3 +3898,16 @@ def test_train_cli_tracking_peak_path(tmp_path, mgf_small, monkeypatch):
     )
     assert result.exit_code == 0, result.output
     assert str(mgf_small) in captured.get("tracking", ())
+
+
+def test_optimizer_kwargs_exclude_non_adam():
+    """Non-optimizer config values must not reach the Adam optimizer."""
+    model = Spec2Pep(
+        lr=1e-3,
+        weight_decay=1e-5,
+        precursor_mass_tol=50.0,
+        isotope_error_range=(0, 1),
+    )
+    assert model.opt_kwargs == {"lr": 1e-3, "weight_decay": 1e-5}
+    optimizers, _ = model.configure_optimizers()
+    assert isinstance(optimizers[0], torch.optim.Adam)

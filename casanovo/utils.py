@@ -16,7 +16,6 @@ import pandas as pd
 import psutil
 import torch
 
-from . import __version__
 from .data.psm import PepSpecMatch
 
 SCORE_BINS = (0.0, 0.5, 0.9, 0.95, 0.99)
@@ -61,28 +60,6 @@ def n_workers() -> int:
     )
 
 
-def split_version(version: str) -> Tuple[str, str, str]:
-    """
-    Split the version into its semantic versioning components.
-
-    Parameters
-    ----------
-    version : str
-        The version number.
-
-    Returns
-    -------
-    major : str
-        The major release.
-    minor : str
-        The minor release.
-    patch : str
-        The patch release.
-    """
-    version_regex = re.compile(r"(\d+)\.(\d+)\.*(\d*)(?:.dev\d+.+)?")
-    return tuple(g for g in version_regex.match(version).groups())
-
-
 def _get_report_dict(
     results_table: pd.DataFrame, score_bins: Iterable[float] = SCORE_BINS
 ) -> Optional[Dict]:
@@ -121,7 +98,7 @@ def _get_report_dict(
     }
 
 
-def log_system_info() -> None:
+def log_system_info(model: str, version: str) -> None:
     """
     Log system information.
 
@@ -134,7 +111,7 @@ def log_system_info() -> None:
     logger.info("OS: %s", platform.system())
     logger.info("OS Version: %s", platform.version())
     logger.info("Python Version: %s", platform.python_version())
-    logger.info("Casanovo Version: %s", __version__)
+    logger.info(f"{model} Version: %s", version)
     logger.info("Depthcharge Version: %s", depthcharge.__version__)
     logger.info("PyTorch Version: %s", torch.__version__)
     if torch.cuda.is_available():
@@ -179,6 +156,8 @@ def log_annotate_report(
     start_time: Optional[float] = None,
     end_time: Optional[float] = None,
     score_bins: Iterable[float] = SCORE_BINS,
+    *,
+    n_missing_predictions: int = 0,
 ) -> None:
     """
     Log run annotation report.
@@ -193,6 +172,9 @@ def log_annotate_report(
         The end time of the sequencing run in seconds since the epoch.
     score_bins: Iterable[float], Optional
         Confidence scores for creating confidence score distribution.
+    n_missing_predictions : int, default=0
+        The number of spectra that did not receive a prediction because
+        beam search did not return a valid peptide.
     """
     log_run_report(start_time=start_time, end_time=end_time)
     run_report = _get_report_dict(
@@ -229,6 +211,13 @@ def log_annotate_report(
         )
         logger.info(
             "Median Peptide Length: %d", run_report["median_sequence_length"]
+        )
+
+    if n_missing_predictions > 0:
+        logger.info(
+            "%d spectra did not receive a prediction because beam search "
+            "did not return a valid peptide",
+            n_missing_predictions,
         )
 
 
@@ -271,3 +260,25 @@ def is_apple_silicon() -> bool:
         Whether the current device is Apple Silicon.
     """
     return platform.system() == "Darwin" and platform.machine() == "arm64"
+
+
+def split_version(version: str) -> Tuple[str, str, str]:
+    """
+    Split the version into its semantic versioning components.
+
+    Parameters
+    ----------
+    version : str
+        The version number.
+
+    Returns
+    -------
+    major : str
+        The major release.
+    minor : str
+        The minor release.
+    patch : str
+        The patch release.
+    """
+    version_regex = re.compile(r"(\d+)\.(\d+)\.*(\d*)(?:.dev\d+.+)?")
+    return tuple(g for g in version_regex.match(version).groups())

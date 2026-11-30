@@ -104,7 +104,9 @@ def test_initialize_model(tmp_path, mgf_small):
         runner.initialize_model(train=False)
 
 
-def test_db_search_no_model_raises(tiny_config_db, mgf_small, tiny_fasta_file):
+def test_db_search_no_model_raises(
+    tiny_config_db, mgf_small, tiny_fasta_file, tmp_path
+):
     """DB search must require an explicit model file."""
     config = Config(tiny_config_db)
     with (
@@ -113,7 +115,11 @@ def test_db_search_no_model_raises(tiny_config_db, mgf_small, tiny_fasta_file):
             ValueError, match="A model file must be provided for DB search"
         ),
     ):
-        runner.db_search((str(mgf_small),), str(tiny_fasta_file), "test.mztab")
+        runner.db_search(
+            (str(mgf_small),),
+            str(tiny_fasta_file),
+            str(tmp_path / "test.mztab"),
+        )
 
 
 def test_save_and_load_weights(tmp_path, mgf_small, tiny_config):
@@ -284,6 +290,27 @@ def test_save_final_model(tmp_path, mgf_small, tiny_config):
     assert validation_file.exists()
 
 
+def test_val_check_interval_float(tmp_path, tiny_config):
+    """A float val_check_interval builds a valid trainer (#627)."""
+    config = Config(tiny_config)
+
+    config.val_check_interval = 0.5
+    with ModelRunner(
+        config, output_dir=tmp_path, overwrite_ckpt_check=False
+    ) as runner:
+        runner.initialize_trainer(train=True)
+        assert runner.trainer.val_check_interval == 0.5
+        assert runner.trainer.check_val_every_n_epoch == 1
+
+    config.val_check_interval = 50
+    with ModelRunner(
+        config, output_dir=tmp_path, overwrite_ckpt_check=False
+    ) as runner:
+        runner.initialize_trainer(train=True)
+        assert runner.trainer.val_check_interval == 50
+        assert runner.trainer.check_val_every_n_epoch is None
+
+
 def test_evaluate_success(tmp_path, mgf_small, tiny_config):
     """Test successful model evaluation with annotated peak files."""
     config = Config(tiny_config)
@@ -306,17 +333,11 @@ def test_evaluate_success(tmp_path, mgf_small, tiny_config):
 
 
 @pytest.mark.parametrize(
-    "input_files, expect_match",
+    "input_files, expect_error",
     [
+        pytest.param(["mzml_small"], True, id="mzml_only"),
         pytest.param(
-            ["mzml_small"],
-            False,
-            id="mzml_only",
-        ),
-        pytest.param(
-            ["mgf_small_unannotated"],
-            True,
-            id="unannotated_mgf_only",
+            ["mgf_small_unannotated"], True, id="unannotated_mgf_only"
         ),
         pytest.param(
             ["mgf_small_unannotated", "mzml_small"],
@@ -324,24 +345,22 @@ def test_evaluate_success(tmp_path, mgf_small, tiny_config):
             id="unannotated_mgf_and_mzml",
         ),
         pytest.param(
-            ["mgf_small", "mzml_small"],
-            False,
-            id="annotated_mgf_and_mzml",
+            ["improperly_annotated_file"],
+            True,
+            id="improperly_annotated_mgf_missing_seq",
+        ),
+        pytest.param(
+            ["mgf_small", "mzml_small"], False, id="annotated_mgf_and_mzml"
         ),
         pytest.param(
             ["mgf_small", "mgf_small_unannotated"],
-            True,
+            False,
             id="annotated_and_unannotated_mgf",
         ),
         pytest.param(
             ["mgf_small", "mgf_small_unannotated", "mzml_small"],
-            True,
+            False,
             id="annotated_unannotated_and_mzml",
-        ),
-        pytest.param(
-            ["improperly_annotated_file"],
-            True,
-            id="improperly_annotated_mgf_missing_seq",
         ),
     ],
 )
@@ -352,13 +371,15 @@ def test_evaluate_failure_cases(
     mgf_small_unannotated,
     tiny_config,
     input_files,
-    expect_match,
+    expect_error,
 ):
-    """Test all evaluation failure modes."""
+    """Test evaluation with unannotated peak files.
+
+    Evaluation fails if no annotated spectra remain, and otherwise skips the
+    unannotated spectra with a warning.
+    """
     exception_string = (
-        "Error creating annotated spectrum dataloaders. This may "
-        "be the result of having an unannotated peak file present "
-        "in the validation peak file path list."
+        "No annotated spectra could be read from the input peak files."
     )
 
     config = Config(tiny_config)
@@ -387,10 +408,11 @@ def test_evaluate_failure_cases(
 
     files = [file_map[name] for name in input_files]
 
-    with pytest.raises(
-        TypeError,
-        match=exception_string if expect_match else None,
-    ):
+    if expect_error:
+        context = pytest.raises(TypeError, match=exception_string)
+    else:
+        context = pytest.warns(UserWarning, match="Skipped")
+    with context:
         with ModelRunner(
             config, model_filename=str(model_file), overwrite_ckpt_check=False
         ) as runner:
@@ -937,3 +959,19 @@ def test_initialize_model_with_new_token_init_passes_validate(
         mock_validate.assert_called_once()
 
     assert runner.model.vocab_size == orig_n + 1
+
+
+def test_initialize_trainer_progress_bar(tmp_path, tiny_config):
+    """db_search hides Lightning's progress bar (#655)."""
+    config = Config(tiny_config)
+    with ModelRunner(
+        config, output_dir=tmp_path, overwrite_ckpt_check=False
+    ) as runner:
+        runner.initialize_trainer(train=True)
+        assert runner.trainer.progress_bar_callback is not None
+
+    with ModelRunner(
+        config, output_dir=tmp_path, overwrite_ckpt_check=False
+    ) as runner:
+        runner.initialize_trainer(train=True, enable_progress_bar=False)
+        assert runner.trainer.progress_bar_callback is None
