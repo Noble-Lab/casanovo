@@ -613,12 +613,18 @@ class ModelRunner:
         else:
             model_clss = AugmentedSpec2Pep
 
+        phase = (
+            {"pretrain": self.pretrain}
+            if model_clss is AugmentedSpec2Pep
+            else {}
+        )
+
         try:
             self.model = model_clss.load_from_checkpoint(
                 self.model_filename,
                 map_location=device,
                 weights_only=False,
-                **loaded_model_params,
+                **{**loaded_model_params, **phase},
             )
             # Use tokenizer initialized from config file instead of loaded
             # from checkpoint file.
@@ -652,7 +658,7 @@ class ModelRunner:
                     self.model_filename,
                     map_location=device,
                     weights_only=False,
-                    **model_params,
+                    **{**model_params, **phase},
                 )
                 ckpt_tokenizer = self.model.hparams.get("tokenizer")
                 self.model.tokenizer = tokenizer

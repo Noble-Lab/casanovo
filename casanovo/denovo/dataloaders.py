@@ -890,7 +890,9 @@ class DeNovoDataModule(pl.LightningDataModule):
                                 ]
                             )
 
-                    if record["precursor_mz"] is not None:
+                    if record["precursor_mz"] is not None and mode.startswith(
+                        "train"
+                    ):
                         record["precursor_mz"] = float(
                             record["precursor_mz"]
                             + self.rng.uniform(-10.0, 10.0)
@@ -1339,7 +1341,7 @@ class DeNovoDataModule(pl.LightningDataModule):
 
                     for scan_rt in range(
                         int(cur_rt / 10) - rt_bins,
-                        int(cur_rt / 10) + rt_bins - 1,
+                        int(cur_rt / 10) + rt_bins + 1,
                     ):
                         for scan_window in range(lo_bin, hi_bin):
                             for mz, rt, charge in bins_by_rt.get(
