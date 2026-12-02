@@ -17,6 +17,24 @@ def test_default():
     assert config.file == "default"
 
 
+@pytest.mark.parametrize(
+    "config_file",
+    sorted((Path(__file__).parents[2] / "casanovo").glob("config*.yaml")),
+    ids=lambda path: path.name,
+)
+def test_shipped_configs(config_file):
+    """Every config shipped with Casanovo loads and its tokens parse."""
+    from depthcharge.tokenizers import PeptideTokenizer
+
+    config = Config(config_file)
+    tokenizer = PeptideTokenizer(residues=config.residues)
+    # A token the ProForma parser rejects would crash any decode that
+    # predicts it.
+    for token in config.residues:
+        peptide = f"{token}G" if token.endswith("-") else token
+        tokenizer.tokenize([peptide])
+
+
 def test_config_yaml_reads_use_utf8(monkeypatch, tiny_config):
     real_open = Path.open
 
