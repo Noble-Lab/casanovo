@@ -11,17 +11,37 @@ import pathlib
 
 
 @pytest.fixture
+def tsv_small_ms2():
+    return (
+        pathlib.Path(__file__).parent
+        / ".."
+        / "sample_data"
+        / "dda_annotations.tsv"
+    )
+
+
+@pytest.fixture
+def mzml_small_ms2():
+    return (
+        pathlib.Path(__file__).parent
+        / ".."
+        / "sample_data"
+        / "dda_preprocessed_spectra.mzML"
+    )
+
+
+@pytest.fixture
 def mzml_small_ms1():
     return (
         pathlib.Path(__file__).parent
         / ".."
         / "sample_data"
-        / "sample_preprocessed_spectra.mzML"
+        / "dia_preprocessed_spectra.mzML"
     )
 
 
 @pytest.fixture
-def tsv_small():
+def tsv_small_ms1():
     return (
         pathlib.Path(__file__).parent
         / ".."

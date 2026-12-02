@@ -576,15 +576,16 @@ class ModelRunner:
                 raise ValueError("A model file must be provided for DB search")
 
             # Train a model from scratch if no model file is provided.
-            if train and (self.casanovo or self.pretrain):
+            if train and self.casanovo:
                 self.model = Spec2Pep(**model_params)
                 return
 
-            if train and not self.casanovo and not self.pretrain:
+            if train and not self.casanovo:
                 model_params["frag_class_weights"] = (
                     self.config.frag_class_weights
                 )
                 model_params["frag_weight"] = self.config.frag_weight
+                model_params["pretrain"] = self.pretrain
                 self.model = AugmentedSpec2Pep(**model_params)
                 return
 

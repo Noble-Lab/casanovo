@@ -915,6 +915,7 @@ class Spec2Pep(pl.LightningModule):
             on_epoch=True,
             sync_dist=True,
             batch_size=pred.shape[0],
+            prog_bar=True,
         )
         return loss
 
@@ -959,6 +960,7 @@ class Spec2Pep(pl.LightningModule):
             on_epoch=True,
             sync_dist=True,
             batch_size=batch_size,
+            prog_bar=True,
         )
 
         # Determine per-file stem and main/tracking classification.
@@ -1300,6 +1302,7 @@ class AugmentedSpec2Pep(Spec2Pep):
         tokenizer: PeptideTokenizer | None = None,
         frag_class_weights: float = 20,
         frag_weight: float = 1e-3,
+        pretrain: bool = False,
         **kwargs: Dict,
     ):
         super().__init__(
@@ -1324,6 +1327,7 @@ class AugmentedSpec2Pep(Spec2Pep):
             **kwargs,
         )
 
+        self.pretrain = pretrain
         self.encoder = AugmentedSpectrumEncoder(
             d_model=dim_model,
             n_head=n_head,
@@ -1333,11 +1337,7 @@ class AugmentedSpec2Pep(Spec2Pep):
             peak_encoder=AugmentedPeakEncoder(dim_model),
         )
 
-        self.frag_layer = torch.nn.Linear(
-            dim_model, 2
-        )  # 2 classes for ion or not and then dimensions of encoding, dim_model
-
-        self.CELoss = torch.nn.CrossEntropyLoss(ignore_index=0)
+        self.frag_layer = torch.nn.Linear(dim_model, 2)
 
         self.register_buffer(
             "frag_class_weights_tensor",
@@ -1349,6 +1349,17 @@ class AugmentedSpec2Pep(Spec2Pep):
         )
 
         self.frag_weight = frag_weight
+
+    # inside AugmentedSpec2Pep
+    def on_before_optimizer_step(self, optimizer):
+        norm = torch.nn.utils.clip_grad_norm_(self.parameters(), float("inf"))
+        self.log(
+            "grad_norm", norm, on_step=True, on_epoch=False, prog_bar=True
+        )
+        if not torch.isfinite(norm):
+            raise RuntimeError(
+                f"Non-finite grad norm at step {self.trainer.global_step}"
+            )
 
     def _call_encoder(self, mzs, ints, extra):
         """Small helper method to call the encoder"""
@@ -1384,7 +1395,8 @@ class AugmentedSpec2Pep(Spec2Pep):
 
         memories, mem_masks = self._call_encoder(mzs, ints, extra)
 
-        pred_frag = self.frag_layer(memories)
+        if not self.pretrain:
+            pred_frag = self.frag_layer(memories)
 
         scores = self.decoder(
             tokens=tokens,
@@ -1392,6 +1404,10 @@ class AugmentedSpec2Pep(Spec2Pep):
             memory_key_padding_mask=mem_masks,
             precursors=precursors,
         )
+
+        # predicted fragment labels and true fragment labels
+        if self.pretrain:
+            return scores, tokens, None, None
 
         return scores, tokens, pred_frag, extra["frag_labels"]
 
@@ -1422,18 +1438,26 @@ class AugmentedSpec2Pep(Spec2Pep):
 
         # Peptide loss
         pred = scores[:, :-1, :].reshape(-1, self.vocab_size)
-        peptide_loss = self.CELoss(pred, tokens.flatten())
+        peptide_loss = self.celoss(pred, tokens.flatten())
 
-        # Fragment loss
-        pred_frag = pred_frag[:, 1:, :].reshape(-1, 2)
-        frag_labels = frag_labels.reshape(-1).long()
+        loss = peptide_loss
+        if not self.pretrain:
+            # Fragment loss
+            pred_frag = pred_frag[:, 1:, :].reshape(-1, 2)
+            frag_labels = frag_labels.reshape(-1).long()
 
-        frag_loss = self.frag_weight * self.fragCELoss(
-            pred_frag,
-            frag_labels,
-        )
+            # Mask padded peaks using ms_array
+            real_peak_mask = (batch["ms_array"] != 0).reshape(-1)
 
-        loss = peptide_loss + frag_loss
+            pred_frag = pred_frag[real_peak_mask]
+            frag_labels = frag_labels[real_peak_mask]
+
+            frag_loss = self.frag_weight * self.fragCELoss(
+                pred_frag,
+                frag_labels,
+            )
+
+            loss = peptide_loss + frag_loss
 
         self.log(
             "train_CELoss",
@@ -1441,26 +1465,31 @@ class AugmentedSpec2Pep(Spec2Pep):
             on_step=False,
             on_epoch=True,
             sync_dist=True,
+            prog_bar=True,
         )
 
-        self.log(
-            "train_FragLoss",
-            frag_loss.detach(),
-            on_step=False,
-            on_epoch=True,
-            sync_dist=True,
-        )
+        if not self.pretrain:
+            self.log(
+                "train_FragLoss",
+                frag_loss.detach(),
+                on_step=False,
+                on_epoch=True,
+                sync_dist=True,
+                prog_bar=True,
+            )
 
-        self.log(
-            "train_FragAcc",
-            (torch.argmax(pred_frag, dim=1) == frag_labels)
-            .float()
-            .mean()
-            .detach(),
-            on_step=False,
-            on_epoch=True,
-            sync_dist=True,
-        )
+        if not self.pretrain:
+            self.log(
+                "train_FragAcc",
+                (torch.argmax(pred_frag, dim=1) == frag_labels)
+                .float()
+                .mean()
+                .detach(),
+                on_step=False,
+                on_epoch=True,
+                sync_dist=True,
+                prog_bar=True,
+            )
 
         self.log(
             "train_loss",
@@ -1468,6 +1497,7 @@ class AugmentedSpec2Pep(Spec2Pep):
             on_step=False,
             on_epoch=True,
             sync_dist=True,
+            prog_bar=True,
         )
 
         return loss
@@ -1508,15 +1538,23 @@ class AugmentedSpec2Pep(Spec2Pep):
         pred = pred[:, :-1, :].reshape(-1, self.vocab_size)
         celoss = self.val_celoss(pred, truth.flatten())
 
-        pred_frag = pred_frag[:, 1:, :].reshape(-1, 2)
-        frag_labels = frag_labels.reshape(-1).long()
+        loss = celoss
+        if not self.pretrain:
+            pred_frag = pred_frag[:, 1:, :].reshape(-1, 2)
+            frag_labels = frag_labels.reshape(-1).long()
 
-        frag_loss = self.frag_weight * self.fragCELoss(
-            pred_frag,
-            frag_labels,
-        )
+            # Mask padded peaks using ms_array
+            real_peak_mask = (batch["ms_array"] != 0).reshape(-1)
 
-        loss = celoss + frag_loss
+            pred_frag = pred_frag[real_peak_mask]
+            frag_labels = frag_labels[real_peak_mask]
+
+            frag_loss = self.frag_weight * self.fragCELoss(
+                pred_frag,
+                frag_labels,
+            )
+
+            loss = celoss + frag_loss
 
         batch_size = pred.shape[0]
         log_kwargs = dict(
@@ -1525,6 +1563,7 @@ class AugmentedSpec2Pep(Spec2Pep):
             on_epoch=True,
             sync_dist=True,
             batch_size=batch_size,
+            prog_bar=True,
         )
 
         # Determine per-file stem and main/tracking classification.
@@ -1540,11 +1579,12 @@ class AugmentedSpec2Pep(Spec2Pep):
                 **log_kwargs,
             )
 
-            self.log(
-                f"valid_FragLoss/{stem}",
-                frag_loss.detach(),
-                **log_kwargs,
-            )
+            if not self.pretrain:
+                self.log(
+                    f"valid_FragLoss/{stem}",
+                    frag_loss.detach(),
+                    **log_kwargs,
+                )
 
         if is_main:
             self.log(
@@ -1553,11 +1593,12 @@ class AugmentedSpec2Pep(Spec2Pep):
                 **log_kwargs,
             )
 
-            self.log(
-                "valid_FragLoss",
-                frag_loss.detach(),
-                **log_kwargs,
-            )
+            if not self.pretrain:
+                self.log(
+                    "valid_FragLoss",
+                    frag_loss.detach(),
+                    **log_kwargs,
+                )
 
             self.log(
                 "valid_loss",
@@ -1565,14 +1606,15 @@ class AugmentedSpec2Pep(Spec2Pep):
                 **log_kwargs,
             )
 
-            self.log(
-                "valid_FragAcc",
-                (torch.argmax(pred_frag, dim=1) == frag_labels)
-                .float()
-                .mean()
-                .detach(),
-                **log_kwargs,
-            )
+            if not self.pretrain:
+                self.log(
+                    "valid_FragAcc",
+                    (torch.argmax(pred_frag, dim=1) == frag_labels)
+                    .float()
+                    .mean()
+                    .detach(),
+                    **log_kwargs,
+                )
 
         if not self.calculate_precision or not is_main:
             return loss
@@ -1626,28 +1668,31 @@ class AugmentedSpec2Pep(Spec2Pep):
         metrics = {
             "step": self.trainer.global_step,
             "train_peptide": np.nan,
-            "train_frag": np.nan,
             "train": np.nan,
-            "train_frag_acc": np.nan,
         }
+        if not self.pretrain:
+            metrics["train_frag"] = np.nan
+            metrics["train_frag_acc"] = np.nan
 
         if "train_CELoss" in callback_metrics:
             metrics["train_peptide"] = (
                 callback_metrics["train_CELoss"].detach().item()
             )
 
-        if "train_FragLoss" in callback_metrics:
-            metrics["train_frag"] = (
-                callback_metrics["train_FragLoss"].detach().item()
-            )
+        if not self.pretrain:
+            if "train_FragLoss" in callback_metrics:
+                metrics["train_frag"] = (
+                    callback_metrics["train_FragLoss"].detach().item()
+                )
 
         if "train_loss" in callback_metrics:
             metrics["train"] = callback_metrics["train_loss"].detach().item()
 
-        if "train_FragAcc" in callback_metrics:
-            metrics["train_frag_acc"] = (
-                callback_metrics["train_FragAcc"].detach().item()
-            )
+        if not self.pretrain:
+            if "train_FragAcc" in callback_metrics:
+                metrics["train_frag_acc"] = (
+                    callback_metrics["train_FragAcc"].detach().item()
+                )
 
         self._history.append(metrics)
         self._log_history()
@@ -1662,27 +1707,31 @@ class AugmentedSpec2Pep(Spec2Pep):
             "step": self.trainer.global_step,
             "valid": np.nan,
             "valid_peptide": np.nan,
-            "valid_frag": np.nan,
-            "valid_frag_acc": np.nan,
         }
+
+        if not self.pretrain:
+            metrics["valid_frag"] = np.nan
+            metrics["valid_frag_acc"] = np.nan
 
         if "valid_CELoss" in callback_metrics:
             metrics["valid_peptide"] = (
                 callback_metrics["valid_CELoss"].detach().item()
             )
 
-        if "valid_FragLoss" in callback_metrics:
-            metrics["valid_frag"] = (
-                callback_metrics["valid_FragLoss"].detach().item()
-            )
+        if not self.pretrain:
+            if "valid_FragLoss" in callback_metrics:
+                metrics["valid_frag"] = (
+                    callback_metrics["valid_FragLoss"].detach().item()
+                )
 
         if "valid_loss" in callback_metrics:
             metrics["valid"] = callback_metrics["valid_loss"].detach().item()
 
-        if "valid_FragAcc" in callback_metrics:
-            metrics["valid_frag_acc"] = (
-                callback_metrics["valid_FragAcc"].detach().item()
-            )
+        if not self.pretrain:
+            if "valid_FragAcc" in callback_metrics:
+                metrics["valid_frag_acc"] = (
+                    callback_metrics["valid_FragAcc"].detach().item()
+                )
 
         # Per-validation-file losses.
         for stem in self.val_stems:
@@ -1714,66 +1763,41 @@ class AugmentedSpec2Pep(Spec2Pep):
         self._log_history()
 
     def _log_history(self) -> None:
-        """
-        Write log to console, if requested.
-        """
         if len(self._history) == 0:
             return
 
+        cols = [
+            ("Train loss", "train"),
+            ("Train peptide", "train_peptide"),
+        ]
+        if not self.pretrain:
+            cols += [
+                ("Train frag", "train_frag"),
+                ("Train frag acc", "train_frag_acc"),
+            ]
+        cols += [("Valid loss", "valid"), ("Valid peptide", "valid_peptide")]
+        if not self.pretrain:
+            cols += [
+                ("Valid frag", "valid_frag"),
+                ("Valid frag acc", "valid_frag_acc"),
+            ]
+        if self.calculate_precision:
+            cols += [
+                ("Peptide precision", "valid_pep_precision"),
+                ("AA precision", "valid_aa_precision"),
+            ]
+
         if len(self._history) == 1:
-            header = (
-                "Step\t"
-                "Train loss\t"
-                "Train peptide\t"
-                "Train frag\t"
-                "Train frag acc\t"
-                "Valid loss\t"
-                "Valid peptide\t"
-                "Valid frag\t"
-                "Valid frag acc"
-            )
-
-            if self.calculate_precision:
-                header += "\tPeptide precision\tAA precision"
-
-            logger.info(header)
+            logger.info("\t".join(["Step"] + [name for name, _ in cols]))
 
         metrics = self._history[-1]
-
         if metrics["step"] % self.n_log != 0:
             return
 
-        msg = (
-            "%i\t"
-            "%.6f\t"
-            "%.6f\t"
-            "%.6f\t"
-            "%.6f\t"
-            "%.6f\t"
-            "%.6f\t"
-            "%.6f\t"
-            "%.6f"
-        )
-
-        vals = [
-            metrics["step"],
-            metrics.get("train", np.nan),
-            metrics.get("train_peptide", np.nan),
-            metrics.get("train_frag", np.nan),
-            metrics.get("train_frag_acc", np.nan),
-            metrics.get("valid", np.nan),
-            metrics.get("valid_peptide", np.nan),
-            metrics.get("valid_frag", np.nan),
-            metrics.get("valid_frag_acc", np.nan),
+        msg = "\t".join(["%i"] + ["%.6f"] * len(cols))
+        vals = [metrics["step"]] + [
+            metrics.get(key, np.nan) for _, key in cols
         ]
-
-        if self.calculate_precision:
-            msg += "\t%.6f\t%.6f"
-            vals += [
-                metrics.get("valid_pep_precision", np.nan),
-                metrics.get("valid_aa_precision", np.nan),
-            ]
-
         logger.info(msg, *vals)
 
 

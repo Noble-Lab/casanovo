@@ -456,7 +456,7 @@ class DeNovoDataModule(pl.LightningDataModule):
             dataset = Dataset.from_lance(paths[0], **params)
         else:
             if not self.casanovo:
-                paths = self._compute_dataframes(paths, annotated, mode)
+                paths = self._compute_dataframes(paths, mode, annotated)
 
             dataset = Dataset(
                 spectra=paths,
@@ -507,6 +507,20 @@ class DeNovoDataModule(pl.LightningDataModule):
                     dda_count += 1
 
         return "dia" if dia_count > dda_count else "dda"
+
+    @staticmethod
+    def _isolation_window(spec):
+        """Return (center, lower, upper) offsets, or None if any is missing."""
+        precursors = spec.get("precursorList", {}).get("precursor", [])
+        if not precursors:
+            return None
+        window = precursors[0].get("isolationWindow", {})
+        center = window.get("isolation window target m/z")
+        lower = window.get("isolation window lower offset")
+        upper = window.get("isolation window upper offset")
+        if center is None or lower is None or upper is None:
+            return None
+        return center, lower, upper
 
     def _dia_to_dataframe(
         self, path, annotated, mode
@@ -650,6 +664,14 @@ class DeNovoDataModule(pl.LightningDataModule):
                 for seq, charge in self._annotate(
                     {**base_record, "peak_file": path}, index
                 ):
+                    if (
+                        charge is None
+                        or charge < 1
+                        or charge > self.max_charge
+                    ):
+                        skipped += 1
+                        continue
+
                     record = dict(base_record)
                     record["seq"] = seq
                     record["precursor_charge"] = charge
@@ -758,8 +780,10 @@ class DeNovoDataModule(pl.LightningDataModule):
             index = self._train_annotation_index
         elif "valid" in mode:
             index = self._validation_annotation_index
-        else:
+        elif "tracking" in mode:
             index = self._tracking_annotation_index
+        else:
+            index = None
 
         with pyteomics.mzml.MzML(str(path)) as reader:
             for spectrum in reader:
@@ -804,51 +828,67 @@ class DeNovoDataModule(pl.LightningDataModule):
                     "ms_array": np.full(len(mz_array), 2, dtype=np.int8),
                 }
 
-                # DDA is always annotated
-                annotations = self._annotate(
-                    {**base_record, "peak_file": path}, index
-                )
+                # DDA is always annotated unless index is None (unannotated mode)
+                if index is None:
+                    annotations = [
+                        (None, charge) for charge in self.valid_charge
+                    ]
+                else:
+                    annotations = self._annotate(
+                        {**base_record, "peak_file": path}, index
+                    )
 
                 if not annotations:
                     skipped += 1
                     continue
 
                 for seq, charge in annotations:
+                    if (
+                        charge is None
+                        or charge < 1
+                        or charge > self.max_charge
+                    ):
+                        skipped_isotopes += 1
+                        continue
+
                     record = dict(base_record)
                     record["seq"] = seq
                     record["precursor_charge"] = charge
-                    record["scan_id"] = scan_id
+                    record["scan_id"] = f"index={scan_id}"
 
                     record = self._apply_preprocessing(
-                        record, self.preprocessing_fn
+                        record, self.cascadia_preprocessing_fn
                     )
                     if record is None:
                         continue
 
-                    iso = self._isotope_peaks(seq, charge, n_top=3)
-                    if iso is None:
-                        skipped_isotopes += 1
-                    else:
-                        iso_mz, iso_int = iso
-                        n_iso = len(iso_mz)
-                        record["mz_array"] = np.concatenate(
-                            [iso_mz, base_record["mz_array"]]
-                        )
-                        record["intensity_array"] = np.concatenate(
-                            [iso_int, base_record["intensity_array"]]
-                        )
-                        record["scan_window_array"] = np.concatenate(
-                            [
-                                np.zeros(n_iso, dtype=np.float32),
-                                base_record["scan_window_array"],
-                            ]
-                        )
-                        record["ms_array"] = np.concatenate(
-                            [
-                                np.full(n_iso, 1, dtype=np.int8),
-                                base_record["ms_array"],
-                            ]
-                        )
+                    # Only add isotope peaks when a sequence is available
+                    if seq is not None:
+                        iso = self._isotope_peaks(seq, charge, n_top=3)
+                        if iso is None:
+                            skipped_isotopes += 1
+                        else:
+                            iso_mz, iso_int = iso
+                            n_iso = len(iso_mz)
+
+                            record["mz_array"] = np.concatenate(
+                                [iso_mz, record["mz_array"]]
+                            )
+                            record["intensity_array"] = np.concatenate(
+                                [iso_int, record["intensity_array"]]
+                            )
+                            record["scan_window_array"] = np.concatenate(
+                                [
+                                    np.zeros(n_iso, dtype=np.float32),
+                                    record["scan_window_array"],
+                                ]
+                            )
+                            record["ms_array"] = np.concatenate(
+                                [
+                                    np.full(n_iso, 1, dtype=np.int8),
+                                    record["ms_array"],
+                                ]
+                            )
 
                     if record["precursor_mz"] is not None:
                         record["precursor_mz"] = float(
@@ -877,7 +917,7 @@ class DeNovoDataModule(pl.LightningDataModule):
 
         return plr.DataFrame(overall_records)
 
-    def _compute_dataframes(self, paths, annotated=False, mode="train"):
+    def _compute_dataframes(self, paths, mode, annotated=False):
         if isinstance(paths, (str, os.PathLike)):
             paths = [paths]
 
@@ -893,6 +933,11 @@ class DeNovoDataModule(pl.LightningDataModule):
                     mode=mode,
                 )
             else:
+                if not annotated and mode.startswith("train"):
+                    raise ValueError(
+                        "DDA data must be annotated for pretraining."
+                    )
+
                 df = self._dda_to_dataframe(
                     path=path,
                     mode=mode,
@@ -920,8 +965,17 @@ class DeNovoDataModule(pl.LightningDataModule):
         sorted_scan_window = scan_window[sort_idx]
         sorted_ms_level = ms_level_arr[sort_idx]
 
+        n = len(sorted_mz)
+        mz64 = sorted_mz.astype(np.float64)
+        # Rank of each peak within its group of equal m/z values.
+        new_group = np.r_[True, mz64[1:] != mz64[:-1]]
+        group_start = np.maximum.accumulate(
+            np.where(new_group, np.arange(n), 0)
+        )
+        unique_mz = mz64 + (np.arange(n) - group_start) * 1e-9
+
         spec = sus.MsmsSpectrum(
-            mz=sorted_mz,
+            mz=unique_mz,
             intensity=sorted_intensity,
             retention_time=base_record.get("retention_time"),
             precursor_mz=base_record.get("precursor_mz"),
@@ -935,16 +989,18 @@ class DeNovoDataModule(pl.LightningDataModule):
         except ValueError:
             return None
 
-        # Create a mask to retain the peaks in the scan_window and ms_level arrays
-        keep_idx = np.empty(len(spec.mz), dtype=int)
-        j = 0
-        for i, m in enumerate(spec.mz):
-            while sorted_mz[j] != m:
-                j += 1
-            keep_idx[i] = j
-            j += 1
+        # unique_mz is strictly increasing, so each surviving peak maps back
+        # to exactly one input peak.
+        keep_idx = np.searchsorted(unique_mz, spec.mz)
+        if not np.array_equal(unique_mz[np.minimum(keep_idx, n - 1)], spec.mz):
+            raise RuntimeError(
+                "Preprocessing changed peak m/z values; cannot map peaks "
+                "back to their scan labels."
+            )
 
-        base_record["mz_array"] = spec.mz
+        base_record["mz_array"] = sorted_mz[
+            keep_idx
+        ]  # original, un-nudged values
         base_record["intensity_array"] = spec.intensity
         base_record["scan_window_array"] = sorted_scan_window[keep_idx]
         base_record["ms_array"] = sorted_ms_level[keep_idx]
@@ -1053,11 +1109,10 @@ class DeNovoDataModule(pl.LightningDataModule):
         index = {}
         for row in annotation_data_frame.iter_rows(named=True):
             fp = row["file_path"]
-            # absolute -> full resolved path; bare/relative -> basename
             file_key = (
                 os.path.realpath(fp)
                 if os.path.isabs(fp)
-                else os.path.basename(fp)
+                else os.path.normpath(fp)
             )
             key = (
                 file_key,
@@ -1071,19 +1126,70 @@ class DeNovoDataModule(pl.LightningDataModule):
             centers.setdefault(peak_file, []).append((mz, rt, 1))
         return centers, index
 
+    _MAX_MISS_LOGS = 20  # detailed miss reports per data module
+
     def _annotate(self, record, annotation_index):
-        mz = record["precursor_mz"]
-        rt = record["retention_time"]
-        mz = None if mz is None else round(float(mz), 4)
-        rt = None if rt is None else round(float(rt), 2)
+        raw_mz = record["precursor_mz"]
+        raw_rt = record["retention_time"]
+        mz = None if raw_mz is None else round(float(raw_mz), 4)
+        rt = None if raw_rt is None else round(float(raw_rt), 2)
         peak_file = record["peak_file"]
-        for file_key in (
+        file_keys = (
             os.path.realpath(peak_file),
             os.path.basename(peak_file),
-        ):
+            os.path.normpath(peak_file),
+        )
+
+        for file_key in file_keys:
             hit = annotation_index.get((file_key, mz, rt))
             if hit:
                 return hit
+
+        # Miss: report the first few in detail, the rest at debug level.
+        n_logged = getattr(self, "_n_miss_logged", 0)
+        if mz is None or rt is None:
+            logger.warning(
+                "Cannot annotate spectrum in %s: precursor_mz=%s, "
+                "retention_time=%s (a missing value can never match)",
+                peak_file,
+                raw_mz,
+                raw_rt,
+            )
+        elif n_logged < self._MAX_MISS_LOGS:
+            self._n_miss_logged = n_logged + 1
+            same_file = [
+                k
+                for k in annotation_index
+                if k[0] in file_keys and k[1] is not None
+            ]
+            nearest = sorted(same_file, key=lambda k: abs(k[1] - mz))[:3]
+            logger.warning(
+                "No annotation for %s: raw mz=%r rt=%r, lookup key "
+                "(mz=%s, rt=%s). Index has %d rows for this file. "
+                "Nearest by m/z (mz, rt, d_mz, d_rt): %s",
+                os.path.basename(peak_file),
+                raw_mz,
+                raw_rt,
+                mz,
+                rt,
+                len(same_file),
+                [
+                    (k[1], k[2], round(k[1] - mz, 4), round(k[2] - rt, 2))
+                    for k in nearest
+                ],
+            )
+            if n_logged + 1 == self._MAX_MISS_LOGS:
+                logger.warning(
+                    "Further annotation misses will be logged at DEBUG level."
+                )
+        else:
+            logger.debug(
+                "No annotation for %s mz=%s rt=%s",
+                os.path.basename(peak_file),
+                mz,
+                rt,
+            )
+
         return []
 
     def _select_top_peaks(self, spec, sqrt_passes=1):
@@ -1176,6 +1282,7 @@ class DeNovoDataModule(pl.LightningDataModule):
         prec_to_spec = {}
         bins_by_rt = {}
         rt_bins = max(1, int(np.ceil(time_width / 10)))
+        n_incomplete = 0
 
         for part in f_to_mzrt_to_pep:
             for (scan_window, scan_rt), entries in f_to_mzrt_to_pep[
@@ -1217,24 +1324,22 @@ class DeNovoDataModule(pl.LightningDataModule):
                                 )
 
                 elif spec["ms level"] == 2:
+                    iso = self._isolation_window(spec)
+                    if iso is None:
+                        n_incomplete += 1
+                        continue
+                    window_center, lower_offset, upper_offset = iso
+
                     mzs, intensities = self._select_top_peaks(
                         spec, sqrt_passes=1
                     )
-
-                    window = spec["precursorList"]["precursor"][0][
-                        "isolationWindow"
-                    ]
-
-                    window_center = window["isolation window target m/z"]
-                    lower_offset = window["isolation window lower offset"]
-                    upper_offset = window["isolation window upper offset"]
 
                     lo_bin = int((window_center - lower_offset) / 10) - 1
                     hi_bin = int((window_center + upper_offset) / 10) + 1
 
                     for scan_rt in range(
-                        int(cur_rt / 10) - 1,
-                        int(cur_rt / 10) + 2,
+                        int(cur_rt / 10) - rt_bins,
+                        int(cur_rt / 10) + rt_bins - 1,
                     ):
                         for scan_window in range(lo_bin, hi_bin):
                             for mz, rt, charge in bins_by_rt.get(
@@ -1267,33 +1372,6 @@ class DeNovoDataModule(pl.LightningDataModule):
         return prec_to_spec
 
     def _get_centers(self, mzml_file):
-        """
-        Bin MS2 precursor windows by m/z and retention time for fast lookup.
-
-        Parameters
-        ----------
-        mzml_file : str
-            Path to the mzML file to index.
-
-        Returns
-        -------
-        f_to_mzrt_to_pep : dict[int, dict[tuple[int, int], list[tuple[float, float, int]]]]
-            Nested lookup keyed by chunk index then the transformed cycle type.
-            Each value is a list of (window_center, cur_rt, charge) where the charge
-            is a placeholder.
-        max_mz : int
-            The largest observed isolation-window m/z bin.
-        window_size : float
-            Isolation window width from the last MS2 spectrum processed.
-        cycle_time : float
-            Time (seconds) between the two most recent MS1 scans, taken from the last
-            MS1 spectrum processed.
-
-        Raises
-        ------
-        ValueError
-            If the file contains no MS1 scans or no MS2 scans.
-        """
         f_to_mzrt_to_pep = {}
         max_mz = 0
         num_spectra = 0
@@ -1301,6 +1379,7 @@ class DeNovoDataModule(pl.LightningDataModule):
         last_rt = None
         cycle_time = None
         window_size = None
+        n_incomplete = 0
         with pyteomics.mzml.read(
             str(mzml_file), decode_binary=False
         ) as reader:
@@ -1313,12 +1392,11 @@ class DeNovoDataModule(pl.LightningDataModule):
 
                     last_rt = cur_rt
                 if spec["ms level"] == 2:
-                    window = spec["precursorList"]["precursor"][0][
-                        "isolationWindow"
-                    ]
-                    window_center = window["isolation window target m/z"]
-                    lower_offset = window["isolation window lower offset"]
-                    upper_offset = window["isolation window upper offset"]
+                    iso = self._isolation_window(spec)
+                    if iso is None:
+                        n_incomplete += 1
+                        continue
+                    window_center, lower_offset, upper_offset = iso
                     window_size = upper_offset + lower_offset
                     cur_rt = self._convert_rt(spec["scanList"]["scan"][0])
                     if num_spectra % 50000 == 0:
@@ -1336,6 +1414,13 @@ class DeNovoDataModule(pl.LightningDataModule):
                         f_to_mzrt_to_pep[part][key] = [
                             (window_center, cur_rt, 1)
                         ]
+
+        if n_incomplete:
+            logger.warning(
+                "Skipped %d MS2 scans without a complete isolation window in %s",
+                n_incomplete,
+                mzml_file,
+            )
 
         if cycle_time is None:
             raise ValueError(
