@@ -478,7 +478,7 @@ class DeNovoDataModule(pl.LightningDataModule):
         dda_count = 0
 
         with pyteomics.mzml.read(
-            str(mzml_file), decode_binary=False
+            str(mzml_file), decode_binary=False, use_index=False
         ) as reader:
             for spec in reader:
                 if spec["ms level"] != 2:
@@ -799,7 +799,7 @@ class DeNovoDataModule(pl.LightningDataModule):
         else:
             index = None
 
-        with pyteomics.mzml.MzML(str(path)) as reader:
+        with pyteomics.mzml.MzML(str(path), use_index=False) as reader:
             for spectrum in reader:
                 if spectrum.get("ms level") != 2:
                     continue
@@ -1108,7 +1108,7 @@ class DeNovoDataModule(pl.LightningDataModule):
         """Time between the first two MS1 scans (stops early)."""
         last_rt = None
         with pyteomics.mzml.read(
-            str(mzml_file), decode_binary=False
+            str(mzml_file), decode_binary=False, use_index=False
         ) as reader:
             for spec in reader:
                 if spec["ms level"] != 1:
@@ -1269,7 +1269,7 @@ class DeNovoDataModule(pl.LightningDataModule):
                     scan_window, []
                 ).extend(entries)
 
-        with pyteomics.mzml.read(str(mzml_file)) as reader:
+        with pyteomics.mzml.read(str(mzml_file), use_index=False) as reader:
             for spec in reader:
                 cur_rt = self._convert_rt(spec["scanList"]["scan"][0])
 
@@ -1358,7 +1358,7 @@ class DeNovoDataModule(pl.LightningDataModule):
         window_size = None
         n_incomplete = 0
         with pyteomics.mzml.read(
-            str(mzml_file), decode_binary=False
+            str(mzml_file), decode_binary=False, use_index=False
         ) as reader:
             for spec in reader:
                 if spec["ms level"] == 1:
