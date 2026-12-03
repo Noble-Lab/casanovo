@@ -28,6 +28,7 @@ dependencies = [
     "pandas",
     "polars",
     "psutil",
+    "pyarrow<17.0",
     "PyGithub",
     "pylance==0.15.0",
     "PyYAML",

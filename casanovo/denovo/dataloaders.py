@@ -720,7 +720,21 @@ class DeNovoDataModule(pl.LightningDataModule):
 
     def _peptide_composition(self, seq):
         """Elemental composition via the tokenizer, or None if a token is unknown."""
-        tokens = self.tokenizer.tokenize([seq], to_strings=True)[0]
+
+        try:
+            tokens = self.tokenizer.tokenize([seq], to_strings=True)[0]
+        except Exception:
+            logging.exception(
+                "Failed to tokenize peptide sequence.\n"
+                "Sequence repr: %r\n"
+                "Sequence type: %s\n"
+                "Sequence length: %s",
+                seq,
+                type(seq).__name__,
+                len(seq) if hasattr(seq, "__len__") else "N/A",
+            )
+            raise
+
         letters, deltas = [], []
         for tok in tokens:
             if tok in _NTERM_DELTAS:
