@@ -228,10 +228,10 @@ def train(
             logger.info("  %s", validation_annotation_path)
 
         runner.train(
-            train_peak_path,
-            validation_peak_path,
-            model if load_all_states else None,
-            tracking_peak_path,
+            train_peak_path=train_peak_path,
+            valid_peak_path=validation_peak_path,
+            ckpt_path=model if load_all_states else None,
+            tracking_peak_path=tracking_peak_path,
             train_annotation_path=train_annotation_path,
             validation_annotation_path=validation_annotation_path,
             tracking_annotation_path=tracking_annotation_path,

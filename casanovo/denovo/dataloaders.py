@@ -1133,7 +1133,7 @@ class DeNovoDataModule(pl.LightningDataModule):
             key = (
                 file_key,
                 round(float(row["precursor_mz"]), 4),
-                round(float(row["retention_time"]), 2),
+                round(float(row["retention_time"]), 4),
             )
             index.setdefault(key, []).append((row["sequence"], row["charge"]))
 
@@ -1142,14 +1142,17 @@ class DeNovoDataModule(pl.LightningDataModule):
             centers.setdefault(peak_file, []).append((mz, rt, 1))
         return centers, index
 
-    _MAX_MISS_LOGS = 20  # detailed miss reports per data module
-
     def _annotate(self, record, annotation_index):
-        raw_mz = record["precursor_mz"]
-        raw_rt = record["retention_time"]
-        mz = None if raw_mz is None else round(float(raw_mz), 4)
-        rt = None if raw_rt is None else round(float(raw_rt), 2)
+        if record["precursor_mz"] is None:
+            raise ValueError("Precursor m/z cannot be None for a spectra.")
+
+        if record["retention_time"] is None:
+            raise ValueError("Retention time cannot be None for a spectra.")
+
         peak_file = record["peak_file"]
+        mz = round(float(record["precursor_mz"]), 4)
+        rt = round(float(record["retention_time"]), 4)
+
         file_keys = (
             os.path.realpath(peak_file),
             os.path.basename(peak_file),
@@ -1161,51 +1164,9 @@ class DeNovoDataModule(pl.LightningDataModule):
             if hit:
                 return hit
 
-        # Miss: report the first few in detail, the rest at debug level.
-        n_logged = getattr(self, "_n_miss_logged", 0)
-        if mz is None or rt is None:
-            logger.warning(
-                "Cannot annotate spectrum in %s: precursor_mz=%s, "
-                "retention_time=%s (a missing value can never match)",
-                peak_file,
-                raw_mz,
-                raw_rt,
-            )
-        elif n_logged < self._MAX_MISS_LOGS:
-            self._n_miss_logged = n_logged + 1
-            same_file = [
-                k
-                for k in annotation_index
-                if k[0] in file_keys and k[1] is not None
-            ]
-            nearest = sorted(same_file, key=lambda k: abs(k[1] - mz))[:3]
-            logger.warning(
-                "No annotation for %s: raw mz=%r rt=%r, lookup key "
-                "(mz=%s, rt=%s). Index has %d rows for this file. "
-                "Nearest by m/z (mz, rt, d_mz, d_rt): %s",
-                os.path.basename(peak_file),
-                raw_mz,
-                raw_rt,
-                mz,
-                rt,
-                len(same_file),
-                [
-                    (k[1], k[2], round(k[1] - mz, 4), round(k[2] - rt, 2))
-                    for k in nearest
-                ],
-            )
-            if n_logged + 1 == self._MAX_MISS_LOGS:
-                logger.warning(
-                    "Further annotation misses will be logged at DEBUG level."
-                )
-        else:
-            logger.debug(
-                "No annotation for %s mz=%s rt=%s",
-                os.path.basename(peak_file),
-                mz,
-                rt,
-            )
-
+        logger.warning(
+            "Unable to find any annotations for %s m/z and %s rt", mz, rt
+        )
         return []
 
     def _select_top_peaks(self, spec, sqrt_passes=1):
