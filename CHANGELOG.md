@@ -23,7 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Custom config files need five new keys: `decoder_frames`, `inter_ctc_layers`, `inter_ctc_weight`, `muon_lr` and `muon_momentum`. Generate a fresh config with `casanovo configure` and reapply your changes to it.
 - `precursor_mass_tol` and `isotope_error_range` apply in *de novo* mode again: they set the window that precise mass control searches. `isotope_error_range` defaults to `[0, 3]`, because precursors are often picked at the +2 or +3 isotope peak.
 - Changed default gradient clipping to a norm of 2.0, in both the default and the timsTOF config.
-- Remove the unsupported timsTOF modification (`[Carbamyl][Ammonia-loss]-`) from the timsTOF config, and add the five new keys to it.
+- Added the five new keys to the timsTOF config.
 - Upgraded minimum DepthCharge version to 0.5.0.
 - Spectra with invalid information, such as a missing `SEQ` annotation, are now skipped with a warning instead of raising an error. As a result, when evaluating, training, or validating on a mix of annotated and unannotated peak files, only the annotated spectra are used. An error is still raised if no valid spectra remain; when sequencing, its message now points to the "Skipped N spectra" warning for the cause instead of assuming an unannotated peak file.
 - `val_check_interval` now accepts a float in `[0, 1]` to validate at a fraction of each training epoch, in addition to an integer number of training steps.
@@ -46,6 +46,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Removed the override that forced `accelerator: "auto"` to `"cpu"` on Apple Silicon devices.
 - Removed `train_label_smoothing`, since the CTC loss has no label smoothing. A config file that still sets it gets a warning and the value is ignored.
+
+## [5.2.2] - 2026-11-24
+
+### Changed
+
+- Remove unsupported timsTOF modifications (deamidation, carbamylation) from the timsTOF config.
+
+### Fixed
+
+- Correctly handle absence of fixed modifications during database search mode.
 
 ## [5.2.1] - 2026-08-12
 
@@ -406,7 +416,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Initial Casanovo version.
 
-[Unreleased]: https://github.com/Noble-Lab/casanovo/compare/v5.2.1...HEAD
+[Unreleased]: https://github.com/Noble-Lab/casanovo/compare/v5.2.2...HEAD
+[5.2.2]: https://github.com/Noble-Lab/casanovo/compare/v5.2.1...v5.2.2
 [5.2.1]: https://github.com/Noble-Lab/casanovo/compare/v5.2.0...v5.2.1
 [5.2.0]: https://github.com/Noble-Lab/casanovo/compare/v5.1.2...v5.2.0
 [5.1.2]: https://github.com/Noble-Lab/casanovo/compare/v5.1.1...v5.1.2
