@@ -542,7 +542,6 @@ class DeNovoDataModule(pl.LightningDataModule):
             An iterator of dataframes with the centered spectra.
         """
         overall_records = []
-        scan_id = 0
 
         if annotated:
             if mode == "train" and self.train_annotation_data_frame is None:
@@ -608,6 +607,7 @@ class DeNovoDataModule(pl.LightningDataModule):
             if "ms1_scans" not in value or "scans" not in value:
                 skipped += 1
                 continue
+            scan_index = value.get("scan_index")
 
             scans = np.array(value["scans"], dtype=object)
             rts = np.array(value["rts"])
@@ -675,7 +675,7 @@ class DeNovoDataModule(pl.LightningDataModule):
                     record = dict(base_record)
                     record["seq"] = seq
                     record["precursor_charge"] = charge
-                    record["scan_id"] = f"index={scan_id}"
+                    record["scan_id"] = f"scan={scan_index}"
 
                     record = self._apply_preprocessing(
                         record, self.cascadia_preprocessing_fn
@@ -691,13 +691,12 @@ class DeNovoDataModule(pl.LightningDataModule):
 
                     record["frag_labels"] = frag_labels
                     overall_records.append(record)
-                    scan_id += 1
 
             else:
                 for charge in self.valid_charge:
                     record = dict(base_record)
                     record["precursor_charge"] = charge
-                    record["scan_id"] = f"index={scan_id}"
+                    record["scan_id"] = f"scan={scan_index}"
 
                     record = self._apply_preprocessing(
                         record, self.cascadia_preprocessing_fn
@@ -706,7 +705,6 @@ class DeNovoDataModule(pl.LightningDataModule):
                         continue
 
                     overall_records.append(record)
-                    scan_id += 1
 
         if skipped > 0:
             logger.warning(
@@ -786,7 +784,6 @@ class DeNovoDataModule(pl.LightningDataModule):
 
     def _dda_to_dataframe(self, path, mode):
         overall_records = []
-        scan_id = 0
         skipped = 0
         skipped_isotopes = 0
 
@@ -800,7 +797,7 @@ class DeNovoDataModule(pl.LightningDataModule):
             index = None
 
         with pyteomics.mzml.MzML(str(path), use_index=False) as reader:
-            for spectrum in reader:
+            for idx, spectrum in enumerate(reader):
                 if spectrum.get("ms level") != 2:
                     continue
 
@@ -868,7 +865,7 @@ class DeNovoDataModule(pl.LightningDataModule):
                     record = dict(base_record)
                     record["seq"] = seq
                     record["precursor_charge"] = charge
-                    record["scan_id"] = f"index={scan_id}"
+                    record["scan_id"] = f"scan={idx}"
 
                     record = self._apply_preprocessing(
                         record, self.cascadia_preprocessing_fn
@@ -913,7 +910,6 @@ class DeNovoDataModule(pl.LightningDataModule):
                         )
 
                     overall_records.append(record)
-                    scan_id += 1
 
         if skipped > 0:
             logger.warning(
@@ -1333,6 +1329,11 @@ class DeNovoDataModule(pl.LightningDataModule):
                                 ):
                                     continue
 
+                                is_center = (
+                                    abs(cur_rt - rt) < 1e-3
+                                    and abs(window_center - mz) < 1e-3
+                                )
+
                                 self._accumulate_scan(
                                     prec_to_spec,
                                     (mz, rt, charge),
@@ -1343,6 +1344,11 @@ class DeNovoDataModule(pl.LightningDataModule):
                                     cur_rt - rt,
                                     window_width=max(
                                         lower_offset, upper_offset
+                                    ),
+                                    **(
+                                        {"scan_index": spec["index"]}
+                                        if is_center
+                                        else {}
                                     ),
                                 )
 
