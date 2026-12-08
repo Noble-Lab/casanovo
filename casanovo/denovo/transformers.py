@@ -235,11 +235,8 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         for one (see ``_prepare_frames``).
 
         ``tgt_key_padding_mask`` marks padding in ``tokens``, and the
-        precursor token is prepended here so callers need not. Leave it
-        None to decode de novo, where every frame is a real slot; pass
-        ``tokens == padding_idx`` when the tokens are real sequences
-        padded to a common length, as in a database search. Nothing can
-        infer which case applies, since both pad with token 0.
+        precursor token is prepended here. Fixed-frame CTC decoding
+        leaves the mask unset because every frame is a real slot.
         """
         encoded, full_mask = self._prepare_frames(tokens, *args, **kwargs)
         if tgt_key_padding_mask is not None:
