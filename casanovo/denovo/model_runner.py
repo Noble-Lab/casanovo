@@ -24,12 +24,13 @@ from .. import utils
 from ..config import Config
 from ..data import db_utils, ms_io
 from ..denovo.dataloaders import DeNovoDataModule
+from ..denovo.db_search_ctc import CtcDbSpec2Pep
 from ..denovo.evaluate import (
     aa_match_batch,
     aa_match_metrics,
     precision_coverage,
 )
-from ..denovo.model import DbSpec2Pep, Spec2Pep
+from ..denovo.model import Spec2Pep
 
 logger = logging.getLogger("casanovo")
 
@@ -624,7 +625,7 @@ class ModelRunner:
         # First try loading model details from the weights file,
         # otherwise use the provided configuration.
         device = torch.empty(1).device  # Use the default device.
-        model_clss = DbSpec2Pep if db_search else Spec2Pep
+        model_clss = CtcDbSpec2Pep if db_search else Spec2Pep
         try:
             self.model = model_clss.load_from_checkpoint(
                 self.model_filename,

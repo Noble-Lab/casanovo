@@ -234,7 +234,8 @@ def log_annotate_report(
             logger.info(
                 "Throughput: %.2f spectra/s", distinct_spectra / time_elapsed
             )
-        logger.info("Score Distribution:")
+        if run_report["score_bins"]:
+            logger.info("Score Distribution:")
         for score, pop in sorted(run_report["score_bins"].items()):
             logger.info(
                 "%s %s (%.2f%%) scored ≥ %s",

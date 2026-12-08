@@ -304,6 +304,7 @@ def db_search(
             runner.writer.psms,
             start_time=start_time,
             end_time=time.time(),
+            score_bins=(),
             n_missing_predictions=runner.model.n_missing_predictions,
             average_precision=runner.average_precision,
         )
