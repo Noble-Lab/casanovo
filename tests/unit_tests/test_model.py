@@ -1,4 +1,6 @@
 import copy
+import itertools
+import math
 import logging
 import unittest.mock
 
@@ -18,6 +20,7 @@ from casanovo.denovo.model import (
     DbSpec2Pep,
     Spec2Pep,
     _calc_match_score,
+    _ctc_log_likelihood,
     _peptide_score,
 )
 
@@ -344,69 +347,26 @@ def test_psm_batches(tiny_config):
     assert num_spectra == 24
 
 
-def test_db_stop_token(tiny_config):
-    """Check that the stop token contributes only to the match score."""
-    peptides_one = [
-        "SGSGSG",
-        "GSGSGT",
-        "SGSGTD",
-        "FSGSGS",
-        "ATSIPA",
-        "GASTRA",
-        "LSLSPG",
-        "ASQSVS",
-        "GSGTDF",
-        "SLSPGE",
-        "AQLLFL",
-        "QPEDFA",
-    ]
-
-    peptides_two = [
-        "SQSVSS",
-        "KPGQAP",
-        "SPPTLS",
-        "ASTRAT",
-        "RFSGSG",
-        "IYGAST",
-        "APAQLL",
-        "PTLSLS",
-        "TLSLSP",
-        "TLTISS",
-        "WYQQKP",
-        "TWYQQK",
-    ]
-
-    def mock_get_candidates(precursor_mz, precorsor_charge):
-        if precorsor_charge == 1:
-            return pd.Index(peptides_one)
-        else:
-            return pd.Index(peptides_two)
-
-    tokenizer = depthcharge.tokenizers.peptides.PeptideTokenizer(
-        residues=Config(tiny_config).residues
+def test_db_ctc_alignment_probability():
+    """Compare batched scores with exact alignment sums, including stop."""
+    probs = torch.arange(1, 31, dtype=torch.float64).reshape(5, 6)
+    probs = probs / probs.sum(dim=-1, keepdim=True)
+    targets = torch.tensor([[1, 2, 3, 4], [1, 1, 4, 0]])
+    scores = _ctc_log_likelihood(
+        probs.log().expand(2, -1, -1), targets, blank_token=5
     )
-    db_model = DbSpec2Pep(tokenizer=tokenizer)
-    db_model.protein_database = unittest.mock.MagicMock()
-    db_model.protein_database.get_candidates = mock_get_candidates
-
-    mock_batch = {
-        "precursor_mz": torch.Tensor([42.0, 84.0]),
-        "precursor_charge": torch.Tensor([1, 2]),
-        "peak_file": ["one.mgf", "two.mgf"],
-        "scan_id": [1, 2],
-        "mz_array": torch.zeros((2, 10)),
-        "intensity_array": torch.zeros((2, 10)),
-    }
-
-    predictions = db_model.predict_step(mock_batch)
-    assert predictions
-    for prediction in predictions:
-        assert len(tokenizer.tokenize(prediction.sequence)[0]) == len(
-            prediction.aa_scores
-        )
-        assert pytest.approx(prediction.peptide_score) != _peptide_score(
-            prediction.aa_scores
-        )
+    for target, score in zip(targets, scores):
+        peptide = tuple(token for token in target.tolist() if token)
+        total = 0.0
+        for path in itertools.product(range(6), repeat=len(probs)):
+            collapsed = tuple(
+                token for token, _ in itertools.groupby(path) if token != 5
+            )
+            if collapsed == peptide:
+                total += math.prod(
+                    probs[i, token].item() for i, token in enumerate(path)
+                )
+        assert score.exp().item() == pytest.approx(total, rel=1e-10)
 
 
 def test_isoleucine_match(tiny_config):
@@ -501,68 +461,45 @@ def test_n_term_scores(tiny_config):
     assert np.allclose(out_writer.psms[1].aa_scores, np.array([0.5, 0.8]))
 
 
-def test_n_term_scores_db(tiny_config, monkeypatch):
-    out_writer = unittest.mock.MagicMock()
-    out_writer.psms = list()
-    model = DbSpec2Pep(
-        out_writer=out_writer,
-        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
-            residues=Config(tiny_config).residues
-        ),
+def test_db_ctc_ranking(tiny_config, monkeypatch):
+    tokenizer = depthcharge.tokenizers.peptides.PeptideTokenizer(
+        residues=Config(tiny_config).residues, reverse=True, stop_token="$"
     )
+    model = DbSpec2Pep(
+        tokenizer=tokenizer, dim_model=16, n_layers=1, decoder_frames=3
+    )
+    peptides = ["[Acetyl]-P", "PP"]
+    candidates = {1: ["PP", "AAAA", "[Acetyl]-P"], 2: peptides, 3: ["AAAA"]}
+    database = unittest.mock.Mock()
+    database.get_candidates.side_effect = lambda _, charge: candidates[charge]
+    database.get_associated_protein.return_value = "UPI_FOOBAR"
+    database.db_peptides = pd.DataFrame(
+        {"calc_mass": [500.0, 500.0]}, index=peptides
+    )
+    model.protein_database = database
 
-    mock_psm_batchs = unittest.mock.MagicMock()
-    mock_psm_batchs.return_value = [
-        {
-            "peak_file": ["one.mgf", "two.mgf"],
-            "scan_id": [1, 2],
-            "precursor_charge": ["+1", "+1"],
-            "precursor_mz": torch.tensor([42.0, 42.0]),
-            "original_seq_str": ["[Acetyl]-P", "PP"],
-        }
-    ]
+    logits = torch.full((3, 4, model.vocab_size), -30.0)
+    first, second = tokenizer.tokenize(peptides, add_stop=True)
+    logits[0, torch.arange(3), first] = 10.0
+    logits[0, 3, model.blank_token] = 10.0
+    logits[1, torch.arange(4), [second[0], model.blank_token, *second[1:]]] = (
+        10.0
+    )
+    decode = unittest.mock.Mock(return_value=(logits, None))
+    monkeypatch.setattr(model, "_forward_step", decode)
 
-    mock_forward = unittest.mock.MagicMock()
-    mock_forward.return_value = (None, None)
-
-    mock_protein_database = unittest.mock.MagicMock()
-    mock_protein_database.get_associated_protein.return_value = "UPI_FOOBAR"
-
-    model._psm_batches = mock_psm_batchs
-    model.forward = mock_forward
-    model.protein_database = mock_protein_database
-
-    with monkeypatch.context() as mnk:
-
-        def _mock_calc_match_score(pred, truth):
-            return np.array([0.4, 0.4]), [
-                np.array([0.5, 0.8, 0.0]),
-                np.array([0.5, 0.8, 0.0]),
-            ]
-
-        mnk.setattr(denovo.model, "_calc_match_score", _mock_calc_match_score)
-        B = 2
-        P = 4
-        mnk.setattr(
-            type(model.encoder),
-            "forward",
-            lambda self, mz, it: (
-                torch.zeros(B, 1, 1),
-                torch.ones(B, 1, dtype=torch.bool),
-            ),
-        )
-
-        dummy_batch = {
-            "mz_array": torch.zeros(B, P),
-            "intensity_array": torch.zeros(B, P),
-            "precursor_mz": torch.tensor([42.0, 42.0]),
-            "precursor_charge": torch.tensor([1.0, 1.0]),
-        }
-        model.on_predict_batch_end(model.predict_step(dummy_batch))
-
-    assert len(out_writer.psms) == 2
-    assert np.allclose(out_writer.psms[0].aa_scores, np.array([0.4]))
-    assert np.allclose(out_writer.psms[1].aa_scores, np.array([0.5, 0.8]))
+    batch = {
+        "peak_file": ["test.mgf"] * 3,
+        "scan_id": ["0", "1", "2"],
+        "precursor_charge": torch.tensor([1, 2, 3]),
+        "precursor_mz": torch.tensor([401.0, 402.0, 403.0]),
+    }
+    matches = model.predict_step(batch)
+    decode.assert_called_once_with(batch)
+    assert [match.sequence for match in matches] == peptides
+    assert all(match.protein == "UPI_FOOBAR" for match in matches)
+    assert all(match.aa_scores == () for match in matches)
+    assert all(match.peptide_score == pytest.approx(0.0) for match in matches)
 
 
 def test_train_val_step_functions():

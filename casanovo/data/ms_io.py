@@ -319,7 +319,7 @@ class MztabWriter:
                     "null",  # start
                     "null",  # end
                     # opt_global_aa_scores
-                    ",".join(list(map("{:.5f}".format, psm.aa_scores))),
+                    ",".join(map("{:.5f}".format, psm.aa_scores)) or "null",
                     psm.sequence,  # opt_global_cv_MS:1003169_proforma_peptidoform_sequence
                 ]
                 if include_scan_col:

@@ -4,6 +4,7 @@ import collections
 import inspect
 import itertools
 import logging
+import math
 import warnings
 from typing import (
     Any,
@@ -1615,9 +1616,8 @@ class DbSpec2Pep(Spec2Pep):
     Subclass of Spec2Pep for the use of Casanovo as an MS/MS database
     search score function.
 
-    Uses teacher forcing to 'query' Casanovo to score a peptide-spectrum
-    pair. Note that this does *not* involve training, but rather that
-    teacher forcing is used for predicting.
+    Autoregressive models score candidates with teacher forcing. CTC models
+    score all candidate alignments using one decoder pass per spectrum.
     """
 
     def __init__(self, *args, **kwargs):
@@ -1709,21 +1709,37 @@ class DbSpec2Pep(Spec2Pep):
         """
         predictions = collections.defaultdict(list)
 
+        blank_token = getattr(self, "blank_token", None)
         with torch.inference_mode():
-            # Pre-compute encoder outputs for the entire batch.
-            mzs, intensities, precursors_all, _ = self._process_batch(batch)
-            memories, mem_masks = self.encoder(mzs, intensities)
-            enc_cache = {
-                "memory": memories,
-                "mem_masks": mem_masks,
-                "precursors_all": precursors_all,
-            }
+            if blank_token is None:
+                mzs, intensities, precursors, _ = self._process_batch(batch)
+                memories, mem_masks = self.encoder(mzs, intensities)
+                enc_cache = {
+                    "memory": memories,
+                    "mem_masks": mem_masks,
+                    "precursors_all": precursors,
+                }
+            else:
+                logits, _ = self._forward_step(batch)
+                log_probs = _ctc_log_probs(logits).transpose(0, 1)
+                # PyTorch's CTC loss has no MPS kernel.
+                if log_probs.device.type == "mps":
+                    log_probs = log_probs.cpu()
+                enc_cache = {"log_probs": log_probs}
 
             for psm_batch in self._psm_batches(batch, enc_cache=enc_cache):
-                pred_logits, truth = self.forward(psm_batch)
-                peptide_scores, aa_scores_all = _calc_match_score(
-                    pred_logits, truth
-                )
+                if blank_token is None:
+                    probs, truth = self.forward(psm_batch)
+                    peptide_scores, aa_scores_all = _calc_match_score(
+                        probs, truth
+                    )
+                else:
+                    log_probs = psm_batch["log_probs"]
+                    targets = psm_batch["seq"].to(log_probs.device)
+                    peptide_scores = _ctc_log_likelihood(
+                        log_probs, targets, blank_token
+                    ).tolist()
+                    aa_scores_all = itertools.repeat(())
 
                 for (
                     filename,
@@ -1742,6 +1758,12 @@ class DbSpec2Pep(Spec2Pep):
                     peptide_scores,
                     aa_scores_all,
                 ):
+                    if blank_token is not None and not math.isfinite(
+                        peptide_score
+                    ):
+                        # A candidate with no valid CTC alignment has score -inf.
+                        continue
+
                     # Omit stop token from reported AA scores.
                     curr_aa_scores = curr_aa_scores[:-1]
                     if self.tokenizer.reverse:
@@ -1813,8 +1835,7 @@ class DbSpec2Pep(Spec2Pep):
             ``precursor_charge``, each pointing to tensors with the
             corresponding data.
         enc_cache : Optional[Dict[str, torch.Tensor]]
-            Optional cache of encoder outputs (``memory``, ``mem_masks``,
-            and ``precursors_all``) to avoid re-computation.
+            Optional cache of encoder outputs or CTC frame log probabilities.
 
         Yields
         ------
@@ -1830,13 +1851,14 @@ class DbSpec2Pep(Spec2Pep):
         charge_iter = batch["precursor_charge"].detach().cpu().tolist()
         mz_iter = batch["precursor_mz"].detach().cpu().tolist()
 
-        # Use pre-computed encoder outputs if available; otherwise compute once here.
         if enc_cache is None:
-            mzs, ints, precursors_all, _ = self._process_batch(batch)
+            mzs, ints, precursors, _ = self._process_batch(batch)
             memories, mem_masks = self.encoder(mzs, ints)
-        else:
-            memories, mem_masks = enc_cache["memory"], enc_cache["mem_masks"]
-            precursors_all = enc_cache["precursors_all"]
+            enc_cache = {
+                "memory": memories,
+                "mem_masks": mem_masks,
+                "precursors_all": precursors,
+            }
 
         # Determine the candidates to score for each spectrum and
         # compile them into new batches with the same size as the original batch.
@@ -1884,17 +1906,26 @@ class DbSpec2Pep(Spec2Pep):
                     psm_batch["seq"], add_stop=True
                 ).to(self.decoder.device)
 
-                # Attach the corresponding (pre)computed encoder outputs for these spectra.
+                # Attach the cached outputs for the candidate spectra.
                 spec_idx = torch.tensor(
-                    [i for i, _ in batch_candidates],
-                    dtype=torch.long,
-                    device=device,
+                    [i for i, _ in batch_candidates], dtype=torch.long
                 )
-                psm_batch["memory"] = memories.index_select(0, spec_idx)
-                psm_batch["mem_masks"] = mem_masks.index_select(0, spec_idx)
-                psm_batch["precursors"] = precursors_all.index_select(
-                    0, spec_idx
-                )
+                if "log_probs" in enc_cache:
+                    log_probs = enc_cache["log_probs"]
+                    psm_batch["log_probs"] = log_probs.index_select(
+                        0, spec_idx.to(log_probs.device)
+                    )
+                else:
+                    spec_idx = spec_idx.to(device)
+                    psm_batch["memory"] = enc_cache["memory"].index_select(
+                        0, spec_idx
+                    )
+                    psm_batch["mem_masks"] = enc_cache[
+                        "mem_masks"
+                    ].index_select(0, spec_idx)
+                    psm_batch["precursors"] = enc_cache[
+                        "precursors_all"
+                    ].index_select(0, spec_idx)
                 # Yield the PSM batch for processing.
                 yield psm_batch
 
@@ -1924,6 +1955,29 @@ def _ctc_log_probs(scores: torch.Tensor) -> torch.Tensor:
     if scores.dtype in (torch.float16, torch.bfloat16):
         scores = scores.float()
     return scores.log_softmax(-1).transpose(0, 1)
+
+
+def _ctc_log_likelihood(
+    log_probs: torch.Tensor,
+    targets: torch.Tensor,
+    blank_token: int,
+) -> torch.Tensor:
+    """Log of the summed CTC alignment probability for each candidate.
+
+    Frame log probabilities are batch first. Targets include the stop token
+    and are right-padded with token 0.
+    """
+    target_lengths = (targets != 0).sum(dim=1)
+    input_lengths = torch.full_like(target_lengths, log_probs.shape[1])
+    return -torch.nn.functional.ctc_loss(
+        log_probs.transpose(0, 1),
+        targets,
+        input_lengths,
+        target_lengths,
+        blank=blank_token,
+        reduction="none",
+        zero_infinity=False,
+    )
 
 
 def _calc_match_score(
