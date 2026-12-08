@@ -1037,6 +1037,15 @@ def test_get_topk_beams(tiny_config):
     assert not torch.equal(new_tokens[0], new_tokens[1])
 
 
+def test_on_load_checkpoint_zeroes_subnormals():
+    """Subnormal weights are set to zero when a checkpoint is loaded."""
+    model = Spec2Pep(dim_model=8, n_head=1, n_layers=1)
+    tiny = torch.finfo(torch.float32).tiny
+    weights = torch.tensor([tiny / 2, -tiny / 4, tiny, 0.5])
+    model.on_load_checkpoint({"state_dict": {"weights": weights}})
+    assert weights.tolist() == [0.0, 0.0, tiny, 0.5]
+
+
 def test_beam_search_decode_early_termination(tiny_config):
     config = Config(tiny_config)
     model = Spec2Pep(

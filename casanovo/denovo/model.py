@@ -1126,6 +1126,24 @@ class Spec2Pep(pl.LightningModule):
 
             self.out_writer.psms.append(spec_match)
 
+    def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        """
+        Set subnormal weights to zero before they are loaded.
+
+        Subnormal floating-point numbers make matrix multiplications on
+        CPUs much slower, and their effect on the model output is
+        negligible.
+
+        Parameters
+        ----------
+        checkpoint : Dict[str, Any]
+            The loaded checkpoint.
+        """
+        for weights in checkpoint["state_dict"].values():
+            if weights.is_floating_point():
+                tiny = torch.finfo(weights.dtype).tiny
+                weights[weights.abs() < tiny] = 0.0
+
     def on_train_start(self):
         """Log optimizer settings."""
         self.log("hp/optimizer_warmup_iters", self.warmup_iters)
