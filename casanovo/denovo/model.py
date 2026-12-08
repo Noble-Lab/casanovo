@@ -318,22 +318,18 @@ class Spec2Pep(pl.LightningModule):
         )
 
         # Get the first prediction.
-        pred = self.decoder(
-            tokens=torch.zeros(batch, 0, dtype=torch.int64, device=device),
-            memory=memories,
-            memory_key_padding_mask=mem_masks,
-            precursors=precursors,
-        ).to(scores.dtype)
-        top_indices = torch.topk(pred[:, 0, :], beam, dim=1)[1]
-        tokens[:, 0, :] = top_indices
-        scores[:, :1, :, :] = einops.repeat(pred, "B L V -> B L V S", S=beam)
+        pred, decoder_cache = self.decoder.start_decoding(
+            precursors, memories, mem_masks
+        )
+        pred = pred.to(scores.dtype)
+        tokens[:, 0, :] = torch.topk(pred, beam, dim=1)[1]
+        scores[:, 0, :, :] = einops.repeat(pred, "B V -> B V S", S=beam)
 
         # Make all tensors the right shape for decoding.
-        precursors = einops.repeat(precursors, "B L -> (B S) L", S=beam)
-        mem_masks = einops.repeat(mem_masks, "B L -> (B S) L", S=beam)
-        memories = einops.repeat(memories, "B L V -> (B S) L V", S=beam)
         tokens = einops.rearrange(tokens, "B L S -> (B S) L")
         scores = einops.rearrange(scores, "B L V S -> (B S) L V")
+        # Decoder cache row of each beam, or -1 if the beam has none.
+        cache_index = torch.arange(batch * beam, device=device) // beam
 
         # Store temporary attributes for use by other methods
         self._batch_size = batch
@@ -367,28 +363,36 @@ class Spec2Pep(pl.LightningModule):
                 if torch.all(finished_beams):
                     break
 
-                # Only update scores for active beams
-                active_beams = ~finished_beams
-                if torch.any(active_beams):
-                    active_tokens = tokens[active_beams, : step + 1]
-                    active_precursors = precursors[active_beams]
-                    active_memories = memories[active_beams]
-                    active_mem_masks = mem_masks[active_beams]
-
-                    active_scores = self.decoder(
-                        tokens=active_tokens,
-                        precursors=active_precursors,
-                        memory=active_memories,
-                        memory_key_padding_mask=active_mem_masks,
-                    ).to(scores.dtype)
-
-                    scores[active_beams, : step + 2, :] = active_scores
+                # Score the next token of the active beams.
+                active_beams = torch.nonzero(~finished_beams).squeeze(1)
+                rows = cache_index[active_beams]
+                if torch.any(rows < 0):
+                    spectra = active_beams // beam
+                    next_scores, decoder_cache = self.decoder.start_decoding(
+                        precursors[spectra],
+                        memories[spectra],
+                        mem_masks[spectra],
+                        tokens[active_beams, : step + 1],
+                    )
+                else:
+                    decoder_cache = decoder_cache.select(rows)
+                    next_scores = self.decoder.decode_step(
+                        tokens[active_beams, step], decoder_cache
+                    )
+                scores[active_beams, step + 1, :] = next_scores.to(
+                    scores.dtype
+                )
 
                 # Find the top-k beams with the highest scores and continue
                 # decoding those.
-                tokens, scores = self._get_topk_beams(
+                tokens, scores, parents = self._get_topk_beams(
                     tokens, scores, finished_beams, batch, step + 1
                 )
+                cache_index = torch.full_like(cache_index, -1)
+                cache_index[active_beams] = torch.arange(
+                    len(active_beams), device=device
+                )
+                cache_index = cache_index[parents]
         finally:
             # Ensure temporary attributes are cleaned up in all cases to prevent memory leaks
             temp_attrs = ["_batch_size", "_beam_size"]
@@ -563,7 +567,7 @@ class Spec2Pep(pl.LightningModule):
         finished_beams: torch.tensor,
         batch: int,
         step: int,
-    ) -> Tuple[torch.tensor, torch.tensor]:
+    ) -> Tuple[torch.tensor, torch.tensor, torch.tensor]:
         """
         Find the top-k beams with the highest scores and continue
         decoding those.
@@ -594,6 +598,8 @@ class Spec2Pep(pl.LightningModule):
          (n_spectra *  n_beams, max_length, n_amino_acids)
             Scores for the predicted amino acid tokens for all beams and
             all spectra.
+        parents : torch.Tensor of shape (n_spectra * n_beams)
+            For each new beam, the index of the beam it continues.
         """
         beam = self.n_beams  # S
         vocab = self.vocab_size  # V
@@ -664,7 +670,8 @@ class Spec2Pep(pl.LightningModule):
         tokens_out = einops.rearrange(tokens_new, "B L S -> (B S) L")
         scores_out = einops.rearrange(scores_new, "B L V S -> (B S) L V")
 
-        return tokens_out, scores_out
+        parents = b_idx * beam + s_idx_flat
+        return tokens_out, scores_out, parents
 
     def _get_top_peptide(
         self,

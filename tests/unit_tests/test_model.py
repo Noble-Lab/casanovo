@@ -18,6 +18,7 @@ from casanovo.denovo.model import (
     _calc_match_score,
     _peptide_score,
 )
+from casanovo.denovo.transformers import PeptideDecoder
 
 
 def test_forward_reverse():
@@ -1029,12 +1030,84 @@ def test_get_topk_beams(tiny_config):
 
     scores[:, step, :4] = torch.tensor([1.0, 2.0, 3.0, 4.0], device=device)
     finished = torch.tensor([True, False], device=device)
-    new_tokens, _ = model._get_topk_beams(
+    new_tokens, _, _ = model._get_topk_beams(
         tokens, scores, finished, batch, step
     )
 
     # only second beam should extend
     assert not torch.equal(new_tokens[0], new_tokens[1])
+
+
+def test_get_topk_beams_parents(tiny_config):
+    model = Spec2Pep(
+        n_beams=2,
+        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
+            residues=Config(tiny_config).residues
+        ),
+    )
+    length = model.max_peptide_len + 1
+    vocab = len(model.tokenizer) + 1
+    tokens = torch.zeros((2, length), dtype=torch.int64)
+    scores = torch.zeros((2, length, vocab))
+    scores[1, 1, 1:3] = torch.tensor([3.0, 2.0])
+    finished = torch.tensor([False, False])
+
+    new_tokens, _, parents = model._get_topk_beams(
+        tokens, scores, finished, 1, 1
+    )
+
+    # Both new beams continue the second beam.
+    assert parents.tolist() == [1, 1]
+    assert new_tokens[:, 1].tolist() == [1, 2]
+
+
+def test_decode_step_matches_forward():
+    """Incremental decoding gives the same scores as a full forward pass."""
+    torch.manual_seed(0)
+    decoder = PeptideDecoder(
+        n_tokens=10, d_model=32, n_head=4, n_layers=2, padding_int=0
+    ).eval()
+    memory = torch.randn(3, 7, 32)
+    mem_mask = torch.zeros(3, 7, dtype=torch.bool)
+    mem_mask[1, 5:] = True
+    precursors = torch.tensor([[1000.0, 2, 501.0]] * 3)
+    tokens = torch.randint(1, 10, (3, 5))
+
+    with torch.no_grad():
+        expected = decoder(
+            tokens,
+            precursors,
+            memory=memory,
+            memory_key_padding_mask=mem_mask,
+        )
+        scores, cache = decoder.start_decoding(precursors, memory, mem_mask)
+        steps = [scores]
+        for i in range(tokens.shape[1]):
+            steps.append(decoder.decode_step(tokens[:, i], cache))
+        torch.testing.assert_close(torch.stack(steps, dim=1), expected)
+
+        # Continue decoding after reordering and repeating sequences.
+        rows = torch.tensor([2, 0, 0])
+        new_token = torch.tensor([1, 2, 3])
+        expected = decoder(
+            torch.cat([tokens[rows], new_token[:, None]], dim=1),
+            precursors[rows],
+            memory=memory[rows],
+            memory_key_padding_mask=mem_mask[rows],
+        )
+        torch.testing.assert_close(
+            decoder.decode_step(new_token, cache.select(rows)),
+            expected[:, -1],
+        )
+
+        # Start decoding from the tokens decoded so far.
+        scores, _ = decoder.start_decoding(
+            precursors[rows],
+            memory[rows],
+            mem_mask[rows],
+            torch.cat([tokens[rows], new_token[:, None]], dim=1),
+        )
+        torch.testing.assert_close(scores, expected[:, -1])
 
 
 def test_on_load_checkpoint_zeroes_subnormals():
