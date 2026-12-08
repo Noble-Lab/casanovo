@@ -236,18 +236,18 @@ def log_annotate_report(
             )
         if run_report["score_bins"]:
             logger.info("Score Distribution:")
-            for score, pop in sorted(run_report["score_bins"].items()):
-                logger.info(
-                    "%s %s (%.2f%%) scored ≥ %s",
-                    pop,
-                    "PSM" if pop == 1 else "PSMs",
-                    pop / num_psms * 100,
-                    (
-                        f"{float(score):.2f}"
-                        if score in SCORE_BINS
-                        else str(float(score))
-                    ),
-                )
+        for score, pop in sorted(run_report["score_bins"].items()):
+            logger.info(
+                "%s %s (%.2f%%) scored ≥ %s",
+                pop,
+                "PSM" if pop == 1 else "PSMs",
+                pop / num_psms * 100,
+                (
+                    f"{float(score):.2f}"
+                    if score in SCORE_BINS
+                    else str(float(score))
+                ),
+            )
 
         logger.info(
             "Min Peptide Length: %d", run_report["min_sequence_length"]

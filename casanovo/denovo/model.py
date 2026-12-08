@@ -2,8 +2,8 @@
 
 import collections
 import inspect
+import itertools
 import logging
-import math
 import warnings
 from typing import (
     Any,
@@ -211,6 +211,7 @@ class Spec2Pep(pl.LightningModule):
         # in _forward_step ask for intermediates from a decoder that scores
         # nothing, and the auxiliary loss would be skipped without a word.
         self.inter_ctc_layers = self.decoder.inter_ctc_layers
+        self.softmax = torch.nn.Softmax(2)
         self.ctc_loss = torch.nn.CTCLoss(
             blank=self.blank_token, zero_infinity=True
         )
@@ -1610,98 +1611,296 @@ class Spec2Pep(pl.LightningModule):
 
 
 class DbSpec2Pep(Spec2Pep):
-    """Rank mass-matched peptides by their CTC log likelihood."""
+    """
+    Subclass of Spec2Pep for the use of Casanovo as an MS/MS database
+    search score function.
 
-    @torch.inference_mode()
+    Uses teacher forcing to 'query' Casanovo to score a peptide-spectrum
+    pair. Note that this does *not* involve training, but rather that
+    teacher forcing is used for predicting.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+    def forward(self, batch: Dict[str, torch.Tensor]):
+        """
+        The forward step.
+
+        Score candidate peptides against an encoder output the batch
+        already carries. Each spectrum is encoded once and all of its
+        candidates are scored against that, so nothing here encodes.
+
+        Parameters
+        ----------
+        batch : Dict[str, torch.Tensor]
+            A candidate batch from ``_psm_batches``, carrying the
+            candidate tokens in ``seq`` and the encoder outputs
+            ``memory``, ``mem_masks``, and ``precursors``.
+
+        Returns
+        -------
+        scores : torch.Tensor of shape (B, length, n_amino_acids)
+            The individual amino acid scores for each prediction,
+            converted to probabilities using a softmax.
+        tokens : torch.Tensor of shape (B, length)
+            The ground truth tokens for each spectrum.
+
+        Notes
+        -----
+        Here ``B`` denotes the number of peptide–spectrum pairs in the
+        current candidate batch (or the number of spectra for a plain
+        forward pass).
+        """
+        if (
+            "memory" in batch
+            and "mem_masks" in batch
+            and "precursors" in batch
+        ):
+            memories, mem_masks = batch["memory"], batch["mem_masks"]
+            precursors = batch["precursors"]
+            tokens = batch["seq"]
+            # These are real peptides padded to the longest candidate in
+            # the batch, unlike the de novo frames, so the padding has to
+            # be masked or a candidate's score depends on what it was
+            # batched with.
+            logits = self.decoder(
+                tokens=tokens,
+                memory=memories,
+                memory_key_padding_mask=mem_masks,
+                precursors=precursors,
+                tgt_key_padding_mask=tokens
+                == self.decoder.token_encoder.padding_idx,
+            )
+            probs = self.softmax(logits)
+            return probs, tokens
+        # Upstream fell back to `_forward_step` here, which was equivalent
+        # because it fed the candidate to the decoder and differed only in
+        # encoding the spectrum again. This decoder takes no peptide: it
+        # decodes blank frames that CTC aligns to the target afterwards, so
+        # `_forward_step` returns frame logits that say nothing about the
+        # candidate, and the same ones for every candidate of a spectrum.
+        # There is no scoring this way, so say so rather than return them.
+        raise ValueError(
+            "Database search scores candidates against a cached encoder "
+            "output; this batch carries none. `_psm_batches` attaches it."
+        )
+
     def predict_step(
-        self, batch: Dict[str, torch.Tensor], *args
-    ) -> List[psm.PepSpecMatch]:
-        """Decode each spectrum once and score all its database candidates."""
-        logits, _ = self._forward_step(batch)
-        log_probs = _ctc_log_probs(logits)
-        # PyTorch's CTC loss has no MPS kernel.
-        if log_probs.device.type == "mps":
-            log_probs = log_probs.cpu()
+        self,
+        batch: Dict[str, torch.Tensor],
+        *args,
+    ) -> List[ms_io.PepSpecMatch]:
+        """
+        A single prediction step.
 
-        precursor_mzs = batch["precursor_mz"].tolist()
-        charges = batch["precursor_charge"].tolist()
+        Parameters
+        ----------
+        batch : Dict[str, torch.Tensor]
+            A batch from the SpectrumDataset, which contains keys:
+            ``mz_array``, ``intensity_array``, ``precursor_mz``, and
+            ``precursor_charge``, each pointing to tensors with the
+            corresponding data.
+
+        Returns
+        -------
+        predictions: List[ms_io.PepSpecMatch]
+            The predicted PSMs for the processed batch.
+        """
         predictions = collections.defaultdict(list)
 
-        for candidates in self._psm_batches(precursor_mzs, charges):
-            indices, peptides = zip(*candidates)
-            spectrum_indices = torch.tensor(
-                indices, dtype=torch.long, device=log_probs.device
-            )
-            targets = self.tokenizer.tokenize(
-                list(peptides), add_stop=True
-            ).to(log_probs.device)
-            scores = _ctc_log_likelihood(
-                log_probs.index_select(1, spectrum_indices),
-                targets,
-                self.blank_token,
-            ).tolist()
+        with torch.inference_mode():
+            # Pre-compute encoder outputs for the entire batch.
+            mzs, intensities, precursors_all, _ = self._process_batch(batch)
+            memories, mem_masks = self.encoder(mzs, intensities)
+            enc_cache = {
+                "memory": memories,
+                "mem_masks": mem_masks,
+                "precursors_all": precursors_all,
+            }
 
-            for i, peptide, score in zip(indices, peptides, scores):
-                # A target with no valid alignment has log likelihood -inf.
-                if not math.isfinite(score):
-                    continue
-                spectrum_id = (batch["peak_file"][i], batch["scan_id"][i])
-                predictions[spectrum_id].append(
-                    psm.PepSpecMatch(
-                        sequence=peptide,
-                        spectrum_id=spectrum_id,
-                        peptide_score=score,
-                        charge=int(charges[i]),
-                        calc_mz=np.nan,
-                        exp_mz=precursor_mzs[i],
-                        aa_scores=(),
-                    )
+            for psm_batch in self._psm_batches(batch, enc_cache=enc_cache):
+                pred_logits, truth = self.forward(psm_batch)
+                peptide_scores, aa_scores_all = _calc_match_score(
+                    pred_logits, truth
                 )
 
-        matches = [
-            match
-            for spectrum_matches in predictions.values()
-            for match in sorted(
-                spectrum_matches,
-                key=lambda match: match.peptide_score,
-                reverse=True,
-            )[: self.top_match]
-        ]
+                for (
+                    filename,
+                    scan,
+                    precursor_charge,
+                    precursor_mz,
+                    peptide,
+                    peptide_score,
+                    curr_aa_scores,
+                ) in zip(
+                    psm_batch["peak_file"],
+                    psm_batch["scan_id"],
+                    psm_batch["precursor_charge"],
+                    psm_batch["precursor_mz"],
+                    psm_batch["original_seq_str"],
+                    peptide_scores,
+                    aa_scores_all,
+                ):
+                    # Omit stop token from reported AA scores.
+                    curr_aa_scores = curr_aa_scores[:-1]
+                    if self.tokenizer.reverse:
+                        curr_aa_scores = curr_aa_scores[::-1]
 
-        for match in matches:
-            match.protein = self.protein_database.get_associated_protein(
-                match.sequence
+                    spectrum_id = (filename, scan)
+                    predictions[spectrum_id].append(
+                        psm.PepSpecMatch(
+                            sequence=peptide,
+                            spectrum_id=spectrum_id,
+                            peptide_score=peptide_score,
+                            charge=int(precursor_charge),
+                            calc_mz=np.nan,
+                            exp_mz=precursor_mz.item(),
+                            aa_scores=curr_aa_scores,
+                        )
+                    )
+
+        # Filter the top-scoring prediction for each spectrum.
+        predictions = list(
+            itertools.chain.from_iterable(
+                sorted(
+                    spectrum_predictions,
+                    key=lambda p: p.peptide_score,
+                    reverse=True,
+                )[: self.top_match]
+                for spectrum_predictions in predictions.values()
+            )
+        )
+
+        # Determine the parent proteins and calc_mz only for the retained PSMs.
+        for pred in predictions:
+            pred.protein = self.protein_database.get_associated_protein(
+                pred.sequence
             )
             calc_mass = self.protein_database.db_peptides.loc[
-                match.sequence, "calc_mass"
+                pred.sequence, "calc_mass"
             ]
-            match.calc_mz = float(calc_mass) / match.charge + PROTON
+            pred.calc_mz = float(calc_mass) / pred.charge + PROTON
 
-        return matches
+        return predictions
 
     def _psm_batches(
-        self, precursor_mzs: Sequence[float], charges: Sequence[int]
-    ) -> Generator[List[Tuple[int, str]], None, None]:
-        """Batch spectrum indices and original FASTA peptide strings."""
-        candidates = [
-            (i, peptide)
-            for i, (mz, charge) in enumerate(zip(precursor_mzs, charges))
-            for peptide in self.protein_database.get_candidates(mz, charge)
-        ]
-        if not candidates:
+        self,
+        batch: Dict[str, torch.Tensor],
+        enc_cache: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> Generator[Dict[str, torch.Tensor], None, None]:
+        """
+        Generates batches of candidate database PSMs.
+
+        PSM batches consist of repeated spectrum information for each
+        candidate peptide to be scored against each spectrum.
+        This method ensures that the batches provided to the model
+        are of a consistent size.
+
+        FIXME: Move this logic to a subclassed DataLoader.
+         This would also allow correctly setting the batch size (now the
+         final batch will be (much) smaller depending on how many
+         spectra remain).
+
+        TODO: The batch creation and generation could potentially be
+         improved using a producer-consumer pattern.
+
+        Parameters
+        ----------
+        batch : Dict[str, torch.Tensor]
+            A batch from the SpectrumDataset, which contains keys:
+            ``mz_array``, ``intensity_array``, ``precursor_mz``, and
+            ``precursor_charge``, each pointing to tensors with the
+            corresponding data.
+        enc_cache : Optional[Dict[str, torch.Tensor]]
+            Optional cache of encoder outputs (``memory``, ``mem_masks``,
+            and ``precursors_all``) to avoid re-computation.
+
+        Yields
+        ------
+        Dict[str, torch.Tensor]
+            Batches of candidate database PSMs ready for scoring. Each batch
+            contains repeated spectrum information for each candidate peptide
+            to be scored against each spectrum.
+        """
+        device = self.decoder.device
+        batch_size = batch["precursor_charge"].shape[0]
+
+        # Iterate precursor charges and m/z values per spectrum.
+        charge_iter = batch["precursor_charge"].detach().cpu().tolist()
+        mz_iter = batch["precursor_mz"].detach().cpu().tolist()
+
+        # Use pre-computed encoder outputs if available; otherwise compute once here.
+        if enc_cache is None:
+            mzs, ints, precursors_all, _ = self._process_batch(batch)
+            memories, mem_masks = self.encoder(mzs, ints)
+        else:
+            memories, mem_masks = enc_cache["memory"], enc_cache["mem_masks"]
+            precursors_all = enc_cache["precursors_all"]
+
+        # Determine the candidates to score for each spectrum and
+        # compile them into new batches with the same size as the original batch.
+        candidates = []
+        for i, (precursor_charge, precursor_mz) in enumerate(
+            zip(charge_iter, mz_iter)
+        ):
+            spec_cands = self.protein_database.get_candidates(
+                precursor_mz, precursor_charge
+            )
+            candidates.extend((i, cand) for cand in spec_cands)
+
+        if len(candidates) == 0:
             return
 
-        batch_size = len(precursor_mzs)
-        with tqdm.tqdm(
+        # Yield PSM sub-batches with a progress bar.
+        progress = tqdm.tqdm(
             total=len(candidates),
             desc="Scoring candidates",
             unit="PSM",
             leave=False,
-        ) as progress:
+        )
+        try:
             for start in range(0, len(candidates), batch_size):
-                batch = candidates[start : start + batch_size]
-                yield batch
-                progress.update(len(batch))
+                batch_candidates = candidates[start : start + batch_size]
+
+                # Repeat the spectrum information for each candidate to be matched.
+                psm_batch = {key: [] for key in [*batch.keys(), "seq"]}
+                for spec_i, cand in batch_candidates:
+                    for key in batch:
+                        psm_batch[key].append(batch[key][spec_i])
+                    psm_batch["seq"].append(cand)
+
+                # Convert tensor items to batched tensors on the correct device.
+                for key in psm_batch:
+                    if isinstance(psm_batch[key][0], torch.Tensor):
+                        psm_batch[key] = torch.stack(psm_batch[key]).to(
+                            self.decoder.device
+                        )
+
+                # Keep the original sequence string for downstream database lookup
+                # (e.g., isoleucine ↔ leucine handling) and tokenize for scoring.
+                psm_batch["original_seq_str"] = psm_batch["seq"]
+                psm_batch["seq"] = self.tokenizer.tokenize(
+                    psm_batch["seq"], add_stop=True
+                ).to(self.decoder.device)
+
+                # Attach the corresponding (pre)computed encoder outputs for these spectra.
+                spec_idx = torch.tensor(
+                    [i for i, _ in batch_candidates],
+                    dtype=torch.long,
+                    device=device,
+                )
+                psm_batch["memory"] = memories.index_select(0, spec_idx)
+                psm_batch["mem_masks"] = mem_masks.index_select(0, spec_idx)
+                psm_batch["precursors"] = precursors_all.index_select(
+                    0, spec_idx
+                )
+                # Yield the PSM batch for processing.
+                yield psm_batch
+
+                progress.update(len(batch_candidates))
+        finally:
+            progress.close()
 
 
 def _ctc_log_probs(scores: torch.Tensor) -> torch.Tensor:
@@ -1727,28 +1926,63 @@ def _ctc_log_probs(scores: torch.Tensor) -> torch.Tensor:
     return scores.log_softmax(-1).transpose(0, 1)
 
 
-def _ctc_log_likelihood(
-    log_probs: torch.Tensor,
-    targets: torch.Tensor,
-    blank_token: int,
-) -> torch.Tensor:
-    """Return the summed CTC alignment probability in log space.
-
-    Frame log probabilities are time first, as returned by
-    ``_ctc_log_probs``. Targets include the stop token and are right-padded
-    with token 0.
+def _calc_match_score(
+    batch_all_aa_scores: torch.Tensor,
+    truth_aa_indices: torch.Tensor,
+) -> Tuple[List[float], List[np.ndarray]]:
     """
-    target_lengths = (targets != 0).sum(dim=1)
-    input_lengths = torch.full_like(target_lengths, log_probs.shape[0])
-    return -torch.nn.functional.ctc_loss(
-        log_probs,
-        targets,
-        input_lengths,
-        target_lengths,
-        blank=blank_token,
-        reduction="none",
-        zero_infinity=False,
+    Calculate the score between the input spectra and associated
+    peptide.
+
+    This function now acts as a wrapper that prepares data for the unified
+    _peptide_score function.
+
+    Parameters
+    ----------
+    batch_all_aa_scores : torch.Tensor
+        Amino acid scores for all amino acids in the vocabulary for
+        every prediction made to generate the associated peptide (for an
+        entire batch).
+    truth_aa_indices : torch.Tensor
+        Indices of the score for each actual amino acid in the peptide
+        (for an entire batch).
+
+    Returns
+    -------
+    peptide_scores: List[float]
+        The peptide score for each PSM in the batch.
+    aa_scores : List[np.ndarray]
+        The amino acid scores for each PSM in the batch.
+    """
+    # Remove trailing token.
+    batch_all_aa_scores = batch_all_aa_scores[:, :-1]
+
+    # Get aa scores corresponding with true aas.
+    per_aa_scores = torch.gather(
+        batch_all_aa_scores, 2, truth_aa_indices.unsqueeze(-1)
+    ).squeeze(-1)
+
+    # Calculate peptide lengths.
+    lengths = (truth_aa_indices != 0).sum(dim=1)
+
+    # Fuse scores and lengths for a single GPU->CPU transfer.
+    fused = torch.cat(
+        [per_aa_scores, lengths.to(per_aa_scores.dtype).unsqueeze(1)], dim=1
     )
+    fused_np = fused.detach().cpu().numpy()
+
+    # Unpack scores and lengths on the CPU.
+    per_aa_np = fused_np[:, :-1]
+    lengths_np = fused_np[:, -1].astype(np.int32, copy=False)
+
+    # Call the single, unified scoring function for batch calculation.
+    peptide_scores = _peptide_score(per_aa_np, lengths=lengths_np).tolist()
+
+    # Extract AA scores for each peptide based on its length.
+    B = per_aa_np.shape[0]
+    aa_scores = [per_aa_np[i, : lengths_np[i]] for i in range(B)]
+
+    return peptide_scores, aa_scores
 
 
 class CosineWarmupScheduler(torch.optim.lr_scheduler._LRScheduler):
@@ -1793,13 +2027,61 @@ class CosineWarmupScheduler(torch.optim.lr_scheduler._LRScheduler):
 
 def _peptide_score(
     aa_scores: Union[np.ndarray, torch.Tensor],
-) -> Union[float, torch.Tensor]:
-    """Return the product of the confidence scores for a de novo peptide."""
+    lengths: Optional[Union[np.ndarray, torch.Tensor]] = None,
+) -> Union[float, np.ndarray, torch.Tensor]:
+    """
+    Calculate the peptide-level confidence score from the raw
+    amino acid scores.
+
+    The peptide score is the product of the raw amino acid scores.
+    This function accepts both NumPy arrays and PyTorch tensors.
+    NumPy inputs are converted to tensors for computation (zero-copy
+    for contiguous CPU arrays) and the result is returned in the
+    original type.
+
+    Parameters
+    ----------
+    aa_scores : np.ndarray or torch.Tensor
+        A 1D array of amino acid scores for a single peptide, or a 2D
+        padded array for a batch of peptides.
+    lengths : Optional[np.ndarray or torch.Tensor]
+        An array of peptide lengths, required when `aa_scores` is a 2D
+        (batched) array.
+
+    Returns
+    -------
+    peptide_score : float, np.ndarray, or torch.Tensor
+        The calculated peptide score or an array of scores for the batch.
+    """
+    # Track whether the input was numpy to return the appropriate type.
     return_numpy = isinstance(aa_scores, np.ndarray)
+
+    # Convert numpy arrays to tensors without copying data (zero-copy for
+    # contiguous CPU arrays), enabling a single unified computation path.
     if return_numpy:
-        # Reversed residue scores can be NumPy views with negative strides.
+        # Reversed views (negative strides) cannot be wrapped as tensors;
+        # ascontiguousarray copies only those.
         aa_scores = torch.as_tensor(np.ascontiguousarray(aa_scores))
 
     eps = torch.finfo(torch.float64).eps
-    peptide_score = torch.exp(torch.clamp(aa_scores, eps, 1).log().sum())
-    return peptide_score.item() if return_numpy else peptide_score
+    log_scores = torch.log(torch.clamp(aa_scores, eps, 1))
+
+    if aa_scores.ndim == 1:
+        # FAST PATH: de novo inference — single peptide.
+        peptide_score = torch.exp(torch.sum(log_scores))
+        return peptide_score.item() if return_numpy else peptide_score
+
+    # BATCH PATH: database search — padded batch of peptides.
+    if lengths is None:
+        raise ValueError("`lengths` must be provided for batched input.")
+    if not isinstance(lengths, torch.Tensor):
+        lengths = torch.tensor(
+            lengths, dtype=torch.long, device=aa_scores.device
+        )
+    else:
+        lengths = lengths.to(dtype=torch.long, device=aa_scores.device)
+    cumsum = torch.cumsum(log_scores, dim=1)
+    batch_size = aa_scores.shape[0]
+    idx = torch.arange(batch_size, device=aa_scores.device)
+    peptide_scores = torch.exp(cumsum[idx, torch.clamp(lengths - 1, min=0)])
+    return peptide_scores.numpy() if return_numpy else peptide_scores
