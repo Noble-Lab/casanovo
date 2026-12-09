@@ -170,6 +170,16 @@ def main() -> None:
     mode.
     """,
 )
+@click.option(
+    "--cpus",
+    type=click.IntRange(min=1),
+    default=1,
+    show_default=True,
+    help="""
+    The number of CPU cores for sequencing on CPU. Casanovo runs one
+    single-threaded process per core. Each process needs its own memory.
+    """,
+)
 def sequence(
     peak_path: Tuple[str],
     model: Optional[str],
@@ -179,6 +189,7 @@ def sequence(
     verbosity: str,
     force_overwrite: bool,
     evaluate: bool,
+    cpus: int,
 ) -> None:
     """De novo sequence peptides from tandem mass spectra.
 
@@ -215,7 +226,9 @@ def sequence(
             logger.info("  %s", peak_file)
 
         results_path = output_path / f"{output_root_name}.mztab"
-        runner.predict(peak_path, str(results_path), evaluate=evaluate)
+        runner.predict(
+            peak_path, str(results_path), evaluate=evaluate, n_cpus=cpus
+        )
         utils.log_annotate_report(
             runner.writer.psms,
             start_time=start_time,

@@ -11,6 +11,7 @@ import torch
 
 from casanovo.config import Config
 from casanovo.data.psm import PepSpecMatch
+from casanovo.denovo import model_runner
 from casanovo.denovo.model_runner import ModelRunner
 
 
@@ -174,6 +175,55 @@ def test_save_and_load_weights(tmp_path, mgf_small, tiny_config):
     # Should work:
     with ModelRunner(config=config, model_filename=str(ckpt)) as runner:
         runner.predict([mgf_small], mztab)
+
+
+def test_predict_with_processes(tmp_path, mgf_small, tiny_config):
+    """Test that worker processes predict the same PSMs as one process."""
+    config = Config(tiny_config)
+    config.max_epochs = 10
+    config.predict_batch_size = 1
+    ckpt = tmp_path / "test.ckpt"
+    with ModelRunner(config=config, output_dir=tmp_path) as runner:
+        runner.train([mgf_small], [mgf_small])
+        runner.trainer.save_checkpoint(ckpt)
+
+    psms, n_missing = {}, {}
+    for n_cpus in (1, 2):
+        with ModelRunner(config=config, model_filename=str(ckpt)) as runner:
+            with unittest.mock.patch.object(
+                runner,
+                "_predict_with_processes",
+                wraps=runner._predict_with_processes,
+            ) as with_processes:
+                runner.predict(
+                    [mgf_small], tmp_path / f"{n_cpus}.mztab", n_cpus=n_cpus
+                )
+            assert with_processes.called == (n_cpus > 1)
+            psms[n_cpus] = runner.writer.psms
+            n_missing[n_cpus] = runner.model.n_missing_predictions
+
+    assert psms[1]
+    assert [(p.spectrum_id, p.sequence) for p in psms[2]] == [
+        (p.spectrum_id, p.sequence) for p in psms[1]
+    ]
+    assert [p.peptide_score for p in psms[2]] == pytest.approx(
+        [p.peptide_score for p in psms[1]]
+    )
+    assert n_missing[2] == n_missing[1]
+
+
+def test_predict_batch_unparsable_peptides():
+    """Test that a worker returns peptides that it cannot parse."""
+    peptides = ["", "[Acetyl]-", "PEPTIDEK"]
+    model = unittest.mock.MagicMock()
+    model.predict_step.return_value = [
+        PepSpecMatch(peptide, ("file", str(i)), 0.5, 2, np.nan, 500.0, [])
+        for i, peptide in enumerate(peptides)
+    ]
+    with unittest.mock.patch.object(model_runner, "_worker_model", model):
+        psms, _ = model_runner._predict_batch({})
+    assert [p.sequence for p in psms] == peptides
+    assert psms[2].aa_sequence == "PEPTIDEK"
 
 
 def test_save_and_load_weights_deprecated(tmp_path, mgf_small, tiny_config):
