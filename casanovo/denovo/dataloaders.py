@@ -11,6 +11,7 @@ import lance.sampler
 import lightning.pytorch as pl
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import spectrum_utils.spectrum as sus
 import torch.distributed as dist
 import torch.utils.data._utils.collate
@@ -111,6 +112,63 @@ class DistributedBatchSampler(lance.sampler.Sampler):
                 return
             n_rows_rank -= batch.num_rows
             yield batch
+
+
+class PeakCountBatchSampler(lance.sampler.Sampler):
+    """
+    Lance sampler that batches spectra with similar numbers of peaks.
+
+    A batch is padded to its spectrum with the most peaks, so batches of
+    spectra with similar numbers of peaks need less padding. The batches
+    with the most peaks come first, so that parallel workers finish at
+    about the same time.
+    """
+
+    def __call__(
+        self,
+        dataset: lance.LanceDataset,
+        *args,
+        batch_size: int = 128,
+        columns: Optional[Sequence[str]] = None,
+        filter: Optional[str] = None,
+        **kwargs,
+    ) -> Generator[pa.RecordBatch, None, None]:
+        """
+        Yield the rows in batches, sorted by decreasing number of peaks.
+
+        Parameters
+        ----------
+        dataset : lance.LanceDataset
+            The Lance dataset to read from.
+        *args
+            Unused positional arguments of the Lance sampler.
+        batch_size : int
+            The number of rows per batch.
+        columns : Optional[Sequence[str]]
+            The columns to read. All columns are read by default.
+        filter : Optional[str]
+            Not supported, must be None.
+        **kwargs
+            Unused keyword arguments of the Lance sampler.
+
+        Yields
+        ------
+        pa.RecordBatch
+            The rows of one batch.
+
+        Raises
+        ------
+        ValueError
+            If a filter is given.
+        """
+        if filter is not None:
+            raise ValueError("PeakCountBatchSampler does not support filters")
+        mz_arrays = dataset.to_table(columns=["mz_array"]).column(0)
+        n_peaks = pc.list_value_length(mz_arrays).to_numpy()
+        order = np.argsort(-n_peaks, kind="stable")
+        for start in range(0, len(order), batch_size):
+            rows = order[start : start + batch_size]
+            yield from dataset.take(rows, columns=columns).to_batches()
 
 
 def _unique_stems(paths: list) -> list:
@@ -426,6 +484,8 @@ class DeNovoDataModule(pl.LightningDataModule):
             # Shard before shuffling, so that each rank shuffles only its
             # own part of the training data.
             dataset.sampler = DistributedBatchSampler()
+        elif mode == "test":
+            dataset.sampler = PeakCountBatchSampler()
 
         if shuffle:
             buffer_batches = max(

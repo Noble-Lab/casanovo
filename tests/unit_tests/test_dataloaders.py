@@ -10,6 +10,7 @@ import torch
 from casanovo.denovo.dataloaders import (
     DeNovoDataModule,
     DistributedBatchSampler,
+    PeakCountBatchSampler,
 )
 
 
@@ -158,6 +159,26 @@ def test_distributed_batch_sampler_too_few_rows(lance_rows):
     """Fewer rows than one global batch cannot be sharded evenly."""
     with pytest.raises(ValueError, match="too few"):
         _sampled_batches(lance_rows, 16, rank=0, world_size=4)
+
+
+def test_peak_count_batch_sampler(tmp_path):
+    """Batches hold spectra with similar numbers of peaks, most first."""
+    n_peaks = [3, 1, 4, 1, 5, 9, 2, 6]
+    path = tmp_path / "peaks.lance"
+    table = pa.table(
+        {"x": list(range(8)), "mz_array": [[100.0] * n for n in n_peaks]}
+    )
+    lance.write_dataset(table, path)
+    batches = PeakCountBatchSampler()(
+        lance.dataset(path), batch_size=3, columns=["x"]
+    )
+    assert [b.column("x").to_pylist() for b in batches] == [
+        [5, 7, 4],
+        [2, 0, 6],
+        [1, 3],
+    ]
+    with pytest.raises(ValueError, match="filter"):
+        next(PeakCountBatchSampler()(lance.dataset(path), filter="x > 1"))
 
 
 @pytest.mark.parametrize("shuffle", [False, True])
