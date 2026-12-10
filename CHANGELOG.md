@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `--load_all_states` was renamed to `--continue_training`. 
 - Subnormal weights are set to zero when a checkpoint is loaded. Subnormal weights in the released checkpoints made sequencing on CPUs about eight times slower.
 - Beam search caches the attention keys and values of the decoder and decodes only the newest token at each step, which makes sequencing on CPUs two to three times faster.
+- Peptide modifications in the mzTab output are parsed once per distinct modification instead of once per peptide.
 - Sequencing batches spectra with similar numbers of peaks, which reduces padding. This makes sequencing of timsTOF data about 2.7 times faster.
 
 ### Fixed
