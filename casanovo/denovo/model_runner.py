@@ -586,6 +586,7 @@ class ModelRunner:
                 )
                 model_params["frag_weight"] = self.config.frag_weight
                 model_params["pretrain"] = self.pretrain
+                model_params["width"] = self.config.width
                 self.model = AugmentedSpec2Pep(**model_params)
                 return
 

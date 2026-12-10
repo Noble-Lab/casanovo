@@ -1303,6 +1303,7 @@ class AugmentedSpec2Pep(Spec2Pep):
         frag_class_weights: float = 20,
         frag_weight: float = 1e-3,
         pretrain: bool = False,
+        width: int = 2,
         **kwargs: Dict,
     ):
         super().__init__(
@@ -1334,7 +1335,9 @@ class AugmentedSpec2Pep(Spec2Pep):
             dim_feedforward=dim_feedforward,
             n_layers=n_layers,
             dropout=dropout,
-            peak_encoder=AugmentedPeakEncoder(dim_model),
+            peak_encoder=AugmentedPeakEncoder(
+                dim_model, max_rt_wavelength=width
+            ),
         )
 
         self.frag_layer = torch.nn.Linear(dim_model, 2)
@@ -1350,7 +1353,6 @@ class AugmentedSpec2Pep(Spec2Pep):
 
         self.frag_weight = frag_weight
 
-    # inside AugmentedSpec2Pep
     def on_before_optimizer_step(self, optimizer):
         norm = torch.nn.utils.clip_grad_norm_(self.parameters(), float("inf"))
         self.log(

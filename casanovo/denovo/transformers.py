@@ -132,6 +132,8 @@ class AugmentedPeakEncoder(torch.nn.Module):
     def __init__(
         self,
         d_model: int = 128,
+        min_rt_wavelength: float = 1e-6,
+        max_rt_wavelength: float = 2.0,
     ) -> None:
         """Initialize the MzEncoder."""
         super().__init__()
@@ -139,6 +141,8 @@ class AugmentedPeakEncoder(torch.nn.Module):
 
         self.mz_time_encoder = PeakEncoder(
             d_model,
+            min_intensity_wavelength=min_rt_wavelength,
+            max_intensity_wavelength=2 * max_rt_wavelength,
         )
 
         self.level_intensity_encoder = torch.nn.Linear(2, d_model, bias=False)
