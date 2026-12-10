@@ -9,8 +9,183 @@ import yaml
 from click.testing import CliRunner
 
 from casanovo import casanovo
+from casanovo import cascadia
 
 TEST_DIR = Path(__file__).resolve().parent
+
+
+def test_train_and_run_cascadia(
+    mzml_small_ms1,
+    tsv_small_ms1,
+    tiny_config,
+    tmp_path,
+    mzml_small_ms2,
+    tsv_small_ms2,
+):
+    run = functools.partial(
+        CliRunner().invoke, cascadia.main, catch_exceptions=False
+    )
+
+    pretrain_args = [
+        "train",
+        str(mzml_small_ms2),
+        "--validation_peak_path",
+        str(mzml_small_ms2),
+        "--config",
+        tiny_config,
+        "--output_dir",
+        str(tmp_path),
+        "--output_root",
+        "pretrain",
+        "--train_annotation_path",
+        str(tsv_small_ms2),
+        "--validation_annotation_path",
+        str(tsv_small_ms2),
+        "--pretrain",
+    ]
+
+    result = run(pretrain_args)
+
+    pretrain_model = tmp_path / "pretrain.epoch=29-step=120.ckpt"
+    pretrain_best_model = tmp_path / "pretrain.best.ckpt"
+
+    assert (
+        result.exit_code == 0
+    ), f"Pretraining CLI failed (exit={result.exit_code}):\n{result.output}"
+
+    assert pretrain_model.exists()
+    assert pretrain_best_model.exists()
+
+    pretrain_output_rootname = "pretrain_test"
+    pretrain_output_filename = (
+        tmp_path / pretrain_output_rootname
+    ).with_suffix(".mztab")
+
+    pretrain_predict_args = [
+        "sequence",
+        "--model",
+        str(pretrain_model),
+        "--config",
+        tiny_config,
+        "--output_dir",
+        str(tmp_path),
+        "--output_root",
+        pretrain_output_rootname,
+        str(mzml_small_ms2),
+    ]
+
+    result = run(pretrain_predict_args)
+
+    print("\n=== Contents of tmp_path ===")
+    for path in sorted(tmp_path.rglob("*")):
+        if path.is_file():
+            print(path.relative_to(tmp_path))
+    print("=========================\n")
+
+    assert (
+        result.exit_code == 0
+    ), f"Pretrained prediction failed:\n{result.output}"
+    assert pretrain_output_filename.is_file()
+
+    # Fine-tune the pretrained model on DIA data.
+    with tiny_config.open("r", encoding="utf-8") as f:
+        config_data = yaml.safe_load(f)
+    original_max_epochs = config_data.get("max_epochs")
+
+    try:
+        # Increase max_epochs so fine-tuning trains for additional epochs.
+        if original_max_epochs is not None:
+            config_data["max_epochs"] = original_max_epochs + 10
+        else:
+            config_data["max_epochs"] = 10
+
+        with tiny_config.open("w", encoding="utf-8") as f:
+            yaml.safe_dump(config_data, f, sort_keys=False)
+
+        finetune_args = [
+            "train",
+            str(mzml_small_ms1),
+            "--validation_peak_path",
+            str(mzml_small_ms1),
+            "--config",
+            tiny_config,
+            "--output_dir",
+            str(tmp_path),
+            "--output_root",
+            "finetune",
+            "--train_annotation_path",
+            str(tsv_small_ms1),
+            "--validation_annotation_path",
+            str(tsv_small_ms1),
+            "--model",
+            str(pretrain_model),
+            "--load_all_states",
+        ]
+
+        result = run(finetune_args)
+
+        finetune_best_model = tmp_path / "finetune.best.ckpt"
+
+        assert (
+            result.exit_code == 0
+        ), f"Fine-tuning CLI failed (exit={result.exit_code}):\n{result.output}"
+
+        assert finetune_best_model.exists()
+
+    finally:
+        # Restore the original config regardless of whether the test passes.
+        if original_max_epochs is None:
+            config_data.pop("max_epochs", None)
+        else:
+            config_data["max_epochs"] = original_max_epochs
+
+        with tiny_config.open("w", encoding="utf-8") as f:
+            yaml.safe_dump(config_data, f, sort_keys=False)
+
+    finetune_output_rootname = "finetune_test"
+    finetune_output_filename = (
+        tmp_path / finetune_output_rootname
+    ).with_suffix(".mztab")
+
+    finetune_predict_args = [
+        "sequence",
+        "--model",
+        str(finetune_best_model),
+        "--config",
+        tiny_config,
+        "--output_dir",
+        str(tmp_path),
+        "--output_root",
+        finetune_output_rootname,
+        str(mzml_small_ms1),
+    ]
+
+    result = run(finetune_predict_args)
+
+    assert (
+        result.exit_code == 0
+    ), f"Fine-tuned prediction failed:\n{result.output}"
+    assert finetune_output_filename.is_file()
+
+
+def test_auxilliary_cli_cascadia(tmp_path, monkeypatch):
+    """Test the secondary CLI commands."""
+    run = functools.partial(
+        CliRunner().invoke, cascadia.main, catch_exceptions=False
+    )
+
+    monkeypatch.chdir(tmp_path)
+    run("configure")
+    assert Path("casanovo.yaml").exists()
+
+    run(["configure", "-o", "test.yaml"])
+    assert Path("test.yaml").exists()
+
+    with pytest.raises(FileExistsError):
+        run(["configure", "-o", "test.yaml"])
+
+    res = run("version")
+    assert res.output
 
 
 def test_train_and_run(
