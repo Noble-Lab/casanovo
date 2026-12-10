@@ -1100,7 +1100,30 @@ def test_decode_step_matches_forward():
             expected[:, -1],
         )
 
+        # Dropping a sequence keeps the cross-attention rows of the others.
+        rows = torch.tensor([0, 2])
+        lazy = cache.select(rows)
+        assert lazy.memory_rows.tolist() == [0, 2]
+        assert lazy.cross_kv is cache.cross_kv
+        assert cache.select(torch.arange(3)) is cache
+        expected = decoder(
+            torch.cat([tokens[rows], new_token[:2, None]], dim=1),
+            precursors[rows],
+            memory=memory[rows],
+            memory_key_padding_mask=mem_mask[rows],
+        )
+        torch.testing.assert_close(
+            decoder.decode_step(new_token[:2], lazy), expected[:, -1]
+        )
+
         # Start decoding from the tokens decoded so far.
+        rows = torch.tensor([2, 0, 0])
+        expected = decoder(
+            torch.cat([tokens[rows], new_token[:, None]], dim=1),
+            precursors[rows],
+            memory=memory[rows],
+            memory_key_padding_mask=mem_mask[rows],
+        )
         scores, _ = decoder.start_decoding(
             precursors[rows],
             memory[rows],
@@ -1108,6 +1131,22 @@ def test_decode_step_matches_forward():
             torch.cat([tokens[rows], new_token[:, None]], dim=1),
         )
         torch.testing.assert_close(scores, expected[:, -1])
+
+
+def test_encode_in_chunks():
+    """Encoding in chunks gives the same memory as one encoder call."""
+    torch.manual_seed(0)
+    model = Spec2Pep(dim_model=16, n_head=2, n_layers=1).eval()
+    mzs = torch.sort(torch.rand(20, 12) * 1000, dim=1).values
+    mzs[3:, 9:] = 0.0
+    mzs[10:, 5:] = 0.0
+    intensities = torch.rand(20, 12) * (mzs > 0)
+
+    with torch.no_grad():
+        expected, expected_mask = model.encoder(mzs, intensities)
+        memories, mem_masks = model._encode(mzs, intensities)
+    assert torch.equal(mem_masks, expected_mask)
+    torch.testing.assert_close(memories[~mem_masks], expected[~expected_mask])
 
 
 def test_on_load_checkpoint_zeroes_subnormals():

@@ -28,11 +28,15 @@ class DecoderCache:
         of shape (n_sequences, n_head, n_peaks, d_head).
     memory_mask : torch.Tensor of shape (n_sequences, 1, 1, n_peaks)
         True for the memory positions that can be attended to.
+    memory_rows : torch.Tensor of shape (n_sequences,), optional
+        The row of ``cross_kv`` and ``memory_mask`` for each sequence.
+        The default is row i for sequence i.
     """
 
     self_kv: list[tuple[torch.Tensor, torch.Tensor]]
     cross_kv: list[tuple[torch.Tensor, torch.Tensor]]
     memory_mask: torch.Tensor
+    memory_rows: torch.Tensor | None = None
 
     def select(self, rows: torch.Tensor) -> "DecoderCache":
         """
@@ -48,8 +52,22 @@ class DecoderCache:
         DecoderCache
             The cache of the selected sequences.
         """
+        n_rows = len(self.self_kv[0][0])
+        if len(rows) == n_rows and torch.equal(
+            rows, torch.arange(n_rows, device=rows.device)
+        ):
+            return self
+        self_kv = [(k[rows], v[rows]) for k, v in self.self_kv]
+        if self.memory_rows is not None:
+            rows = self.memory_rows[rows]
+        # Copying the cross-attention keys and values is expensive, so unused
+        # rows stay until less than half of the rows are in use.
+        if 2 * len(rows) >= len(self.memory_mask) and torch.all(
+            rows[1:] > rows[:-1]
+        ):
+            return DecoderCache(self_kv, self.cross_kv, self.memory_mask, rows)
         return DecoderCache(
-            [(k[rows], v[rows]) for k, v in self.self_kv],
+            self_kv,
             [(k[rows], v[rows]) for k, v in self.cross_kv],
             self.memory_mask[rows],
         )
@@ -259,7 +277,17 @@ class PeptideDecoder(AnalyteTransformerDecoder):
             b_q = cross_attn.in_proj_bias.chunk(3)[0]
             q = self._split_heads(F.linear(x, w_q, b_q))
             k, v = cache.cross_kv[i]
-            out = self._attend(q, k, v, cross_attn.out_proj, cache.memory_mask)
+            if cache.memory_rows is None:
+                out = self._attend(
+                    q, k, v, cross_attn.out_proj, cache.memory_mask
+                )
+            else:
+                q_all = q.new_zeros(len(k), *q.shape[1:])
+                q_all[cache.memory_rows] = q
+                out = F.scaled_dot_product_attention(
+                    q_all, k, v, attn_mask=cache.memory_mask
+                )[cache.memory_rows]
+                out = cross_attn.out_proj(out.transpose(1, 2).flatten(2))
             x = layer.norm2(x + out)
 
             out = layer.linear2(layer.activation(layer.linear1(x)))

@@ -20,6 +20,10 @@ from ..data.db_utils import PROTON
 from ..denovo.transformers import PeptideDecoder, SpectrumEncoder
 from . import evaluate
 
+# On CPUs, encoding a few spectra at a time keeps the attention matrices
+# small, which avoids costly memory allocations.
+_CPU_ENCODER_CHUNK = 8
+
 logger = logging.getLogger("casanovo")
 
 
@@ -279,7 +283,7 @@ class Spec2Pep(pl.LightningModule):
             score, the amino acid scores, and the predicted peptide
             sequence.
         """
-        memories, mem_masks = self.encoder(mzs, intensities)
+        memories, mem_masks = self._encode(mzs, intensities)
 
         # Get device from self for consistent placement
         device = self.device
@@ -403,6 +407,52 @@ class Spec2Pep(pl.LightningModule):
         # Return the peptide with the highest confidence score, within
         # the precursor m/z tolerance if possible.
         return list(self._get_top_peptide(cache_tokens, cache_scores))
+
+    def _encode(
+        self, mzs: torch.Tensor, intensities: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Encode the spectra, on CPUs in chunks of a few spectra.
+
+        Parameters
+        ----------
+        mzs : torch.Tensor of shape (n_spectra, n_peaks)
+            The m/z values of the peaks, zero-padded.
+        intensities : torch.Tensor of shape (n_spectra, n_peaks)
+            The intensities of the peaks, zero-padded.
+
+        Returns
+        -------
+        memories : torch.Tensor of shape (n_spectra, n_positions, d_model)
+            The encoded spectra.
+        mem_masks : torch.Tensor of shape (n_spectra, n_positions)
+            True for the padding positions.
+        """
+        chunk = _CPU_ENCODER_CHUNK
+        if mzs.device.type != "cpu" or len(mzs) <= chunk:
+            return self.encoder(mzs, intensities)
+
+        encoded = [
+            self.encoder(mzs[i : i + chunk], intensities[i : i + chunk])
+            for i in range(0, len(mzs), chunk)
+        ]
+        length = max(memory.shape[1] for memory, _ in encoded)
+        memories, mem_masks = [], []
+        for memory, mask in encoded:
+            n_pad = length - memory.shape[1]
+            memories.append(
+                torch.cat(
+                    [
+                        memory,
+                        memory.new_zeros(len(memory), n_pad, memory.shape[2]),
+                    ],
+                    dim=1,
+                )
+            )
+            mem_masks.append(
+                torch.cat([mask, mask.new_ones(len(mask), n_pad)], dim=1)
+            )
+        return torch.cat(memories), torch.cat(mem_masks)
 
     def _finish_beams(
         self,
@@ -749,43 +799,39 @@ class Spec2Pep(pl.LightningModule):
                 log_score, n_candidates, dim=1
             )
 
-        # Move selection-related tensors to CPU once to avoid per-iteration
-        # GPU synchronization.
-        topk_idx_cpu = topk_idx.cpu()
-        flat_step_cpu = flat_step.cpu()
-        has_stop_cpu = has_stop.cpu()
-        flat_mask_cpu = flat_mask.cpu()
-        topk_peptide_scores_cpu = torch.exp(topk_log_scores.cpu())
+        # Read out the selected candidates once per batch, because many small
+        # tensor operations per spectrum hold the GIL in prediction threads.
+        spectra = torch.arange(batch, device=device).unsqueeze(1)
+        sel_valid = flat_mask[spectra, topk_idx].cpu().tolist()
+        sel_step = flat_step[spectra, topk_idx].cpu().tolist()
+        sel_stop = has_stop[spectra, topk_idx].cpu().tolist()
+        sel_tokens = flat_tokens[spectra, topk_idx].long().cpu().tolist()
+        sel_raw = flat_raw[spectra, topk_idx].cpu().numpy()
+        sel_scores = torch.exp(topk_log_scores.cpu()).tolist()
 
         for i in range(batch):
             pred_peptides = []
             for k in range(n_candidates):
-                idx = topk_idx_cpu[i, k].item()
-                if not flat_mask_cpu[i, idx]:
+                if not sel_valid[i][k]:
                     continue
 
-                step = int(flat_step_cpu[i, idx])
-                pred_tokens = flat_tokens[i, idx, : step + 1].long()
-                stop = bool(has_stop_cpu[i, idx])
+                step = sel_step[i][k]
+                pred_tokens = sel_tokens[i][k][: step + 1]
 
-                if stop:
+                if sel_stop[i][k]:
                     pred_tokens = pred_tokens[:-1]
-                    aa_scores = flat_raw[i, idx, :step].cpu().numpy()
+                    aa_scores = sel_raw[i, k, :step]
                 else:
-                    aa_scores = flat_raw[i, idx, : step + 1].cpu().numpy()
-
-                peptide_score = float(topk_peptide_scores_cpu[i, k])
+                    aa_scores = sel_raw[i, k, : step + 1]
 
                 if self.tokenizer.reverse:
                     aa_scores = aa_scores[::-1]
 
                 pred_peptides.append(
                     (
-                        peptide_score,
+                        sel_scores[i][k],
                         aa_scores,
-                        self.tokenizer.detokenize(
-                            torch.unsqueeze(pred_tokens, 0)
-                        )[0],
+                        self.tokenizer.detokenize([pred_tokens])[0],
                     )
                 )
 
