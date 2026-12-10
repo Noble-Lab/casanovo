@@ -1,6 +1,7 @@
 """Unit tests specifically for the model_runner module."""
 
 import shutil
+import types
 import unittest.mock
 from pathlib import Path
 
@@ -177,8 +178,8 @@ def test_save_and_load_weights(tmp_path, mgf_small, tiny_config):
         runner.predict([mgf_small], mztab)
 
 
-def test_predict_with_processes(tmp_path, mgf_small, tiny_config):
-    """Test that worker processes predict the same PSMs as one process."""
+def test_predict_in_threads(tmp_path, mgf_small, tiny_config):
+    """Test that several threads predict the same PSMs as one thread."""
     config = Config(tiny_config)
     config.max_epochs = 10
     config.predict_batch_size = 1
@@ -192,13 +193,13 @@ def test_predict_with_processes(tmp_path, mgf_small, tiny_config):
         with ModelRunner(config=config, model_filename=str(ckpt)) as runner:
             with unittest.mock.patch.object(
                 runner,
-                "_predict_with_processes",
-                wraps=runner._predict_with_processes,
-            ) as with_processes:
+                "_predict_in_threads",
+                wraps=runner._predict_in_threads,
+            ) as in_threads:
                 runner.predict(
                     [mgf_small], tmp_path / f"{n_cpus}.mztab", n_cpus=n_cpus
                 )
-            assert with_processes.called == (n_cpus > 1)
+            assert in_threads.called == (n_cpus > 1)
             psms[n_cpus] = runner.writer.psms
             n_missing[n_cpus] = runner.model.n_missing_predictions
 
@@ -213,15 +214,14 @@ def test_predict_with_processes(tmp_path, mgf_small, tiny_config):
 
 
 def test_predict_batch_unparsable_peptides():
-    """Test that a worker returns peptides that it cannot parse."""
+    """Test that a prediction thread returns peptides it cannot parse."""
     peptides = ["", "[Acetyl]-", "PEPTIDEK"]
     model = unittest.mock.MagicMock()
     model.predict_step.return_value = [
         PepSpecMatch(peptide, ("file", str(i)), 0.5, 2, np.nan, 500.0, [])
         for i, peptide in enumerate(peptides)
     ]
-    with unittest.mock.patch.object(model_runner, "_worker_model", model):
-        psms, _ = model_runner._predict_batch({})
+    psms, _ = model_runner._predict_batch(model, {})
     assert [p.sequence for p in psms] == peptides
     assert psms[2].aa_sequence == "PEPTIDEK"
 
@@ -1160,3 +1160,28 @@ def test_initialize_trainer_progress_bar(tmp_path, tiny_config):
     ) as runner:
         runner.initialize_trainer(train=True, enable_progress_bar=False)
         assert runner.trainer.progress_bar_callback is None
+
+
+def test_predict_in_threads_error():
+    """Test that an error in a prediction thread stops the prediction."""
+    runner = unittest.mock.MagicMock()
+    runner.model = types.SimpleNamespace(
+        eval=lambda: None,
+        on_predict_start=lambda: None,
+        on_predict_batch_end=lambda psms: None,
+        n_missing_predictions=0,
+    )
+    batches = [{"index": i} for i in range(8)]
+
+    def fail_on_third_batch(model, batch):
+        if batch["index"] == 2:
+            raise RuntimeError("prediction failed")
+        return [], 0
+
+    n_threads = torch.get_num_threads()
+    with unittest.mock.patch.object(
+        model_runner, "_predict_batch", side_effect=fail_on_third_batch
+    ):
+        with pytest.raises(RuntimeError, match="prediction failed"):
+            ModelRunner._predict_in_threads(runner, batches, 2)
+    assert torch.get_num_threads() == n_threads

@@ -176,8 +176,8 @@ def main() -> None:
     default=1,
     show_default=True,
     help="""
-    The number of CPU cores for sequencing on CPU. Casanovo runs one
-    single-threaded process per core. Each process needs its own memory.
+    The number of CPU cores for sequencing on CPU. Casanovo predicts
+    several batches at the same time, one per core.
     """,
 )
 def sequence(

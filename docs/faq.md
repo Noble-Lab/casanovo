@@ -76,10 +76,8 @@ Note that when using `CUDA_VISIBLE_DEVICES`, the GPU numbers (potentially to be 
 ### How can I use all CPU cores when sequencing without a GPU?
 
 Use the `--cpus` option of `casanovo sequence`, for example `--cpus 16`.
-Casanovo then predicts with one single-threaded process per core, which is faster than one process with many threads.
+Casanovo then predicts one batch per core at the same time, which is faster than one prediction with many threads.
 On CPUs, a `predict_batch_size` of 64 in the [config file](https://github.com/Noble-Lab/casanovo/blob/main/casanovo/config.yaml) is faster than the default.
-At this batch size, each process needs about 2 GB of memory for Orbitrap data and about 4 GB for timsTOF data.
-This option is available on Linux only.
 
 **I see "NotImplementedError: The operator 'aten::index.Tensor'..." when using a Mac with an Apple Silicon chip.**
 

@@ -1,14 +1,15 @@
 """Training and testing functionality for the de novo peptide sequencing
 model."""
 
+import concurrent.futures
 import contextlib
+import copy
 import glob
 import logging
 import math
-import multiprocessing
 import os
-import sys
 import tempfile
+import threading
 import warnings
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -38,9 +39,6 @@ from ..denovo.evaluate import (
 from ..denovo.model import DbSpec2Pep, Spec2Pep
 
 logger = logging.getLogger("casanovo")
-
-# The model of a prediction worker process.
-_worker_model = None
 
 
 class ModelRunner:
@@ -370,8 +368,8 @@ class ModelRunner:
             running model evaluation. Files that are not an annotated
             peak file format will be ignored if evaluate is set to true.
         n_cpus : int
-            The number of single-threaded processes for prediction on
-            CPU.
+            The number of prediction threads on CPU, each with one
+            PyTorch thread.
         """
         self.writer = ms_io.MztabWriter(results_path)
         self.writer.set_metadata(
@@ -428,70 +426,83 @@ class ModelRunner:
             raise
 
         predict_dataloader = self.loaders.predict_dataloader()
-        if n_cpus > 1 and not self._can_predict_with_processes():
+        if n_cpus > 1 and not self._can_predict_in_threads():
             logger.warning(
-                "Ignoring %d CPUs: several processes need the CPU "
-                "accelerator, Linux, and 32-bit precision.",
+                "Ignoring %d CPUs: several threads need the CPU accelerator "
+                "and 32-bit precision.",
                 n_cpus,
             )
             n_cpus = 1
         if n_cpus > 1:
-            self._predict_with_processes(predict_dataloader, n_cpus)
+            self._predict_in_threads(predict_dataloader, n_cpus)
         else:
             self.trainer.predict(self.model, predict_dataloader)
 
         if evaluate:
             self.log_metrics(predict_dataloader)
 
-    def _can_predict_with_processes(self) -> bool:
+    def _can_predict_in_threads(self) -> bool:
         """
-        Check whether prediction can run in forked processes.
+        Check whether prediction can run in several threads.
 
         Returns
         -------
         bool
-            True on the CPU accelerator, on Linux, and with 32-bit
-            precision.
+            True on the CPU accelerator with 32-bit precision.
         """
         return (
             isinstance(self.trainer.accelerator, CPUAccelerator)
-            and sys.platform == "linux"
             and self.config.precision == "32-true"
         )
 
-    def _predict_with_processes(
-        self, dataloader: DataLoader, n_processes: int
+    def _predict_in_threads(
+        self, dataloader: DataLoader, n_threads: int
     ) -> None:
         """
-        Predict peptides in forked single-threaded processes.
+        Predict peptides in several threads with one PyTorch thread each.
 
         Beam search multiplies small matrices, so several single-threaded
-        processes are faster than one process with many threads.
+        predictions are faster than one prediction with many threads.
 
         Parameters
         ----------
         dataloader : DataLoader
             The spectra to predict.
-        n_processes : int
-            The number of worker processes.
+        n_threads : int
+            The number of prediction threads.
         """
         self.model.eval()
         self.model.on_predict_start()
-        # Loading the batches during prediction starves the workers.
+        # Loading the batches during prediction slows the threads.
         batches = list(dataloader)
-        with multiprocessing.get_context("fork").Pool(
-            n_processes,
-            initializer=_init_predict_worker,
-            initargs=(self.model,),
-        ) as pool:
-            for psms, n_missing in tqdm.tqdm(
-                pool.imap(_predict_batch, batches),
-                total=len(batches),
-                desc="Predicting",
-                unit="batch",
-            ):
-                self.model.on_predict_batch_end(psms)
-                self.model.n_missing_predictions += n_missing
+        thread_data = threading.local()
+
+        def predict(batch):
+            if not hasattr(thread_data, "model"):
+                # Beam search keeps state on the model. The copy shares the
+                # weights, but not this state.
+                thread_data.model = copy.copy(self.model)
+            return _predict_batch(thread_data.model, batch)
+
+        n_torch_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        pool = concurrent.futures.ThreadPoolExecutor(
+            n_threads, initializer=torch.init_num_threads
+        )
+        try:
+            # The BLAS library has its own thread pool.
+            with threadpoolctl.threadpool_limits(1):
+                for psms, n_missing in tqdm.tqdm(
+                    pool.map(predict, batches),
+                    total=len(batches),
+                    desc="Predicting",
+                    unit="batch",
+                ):
+                    self.model.on_predict_batch_end(psms)
+                    self.model.n_missing_predictions += n_missing
+        finally:
+            pool.shutdown(cancel_futures=True)
+            torch.set_num_threads(n_torch_threads)
 
     def initialize_trainer(
         self, train: bool, *, enable_progress_bar: bool = True
@@ -1081,30 +1092,16 @@ def _get_peak_filenames(
     return sorted(list(found_files))
 
 
-def _init_predict_worker(model: Spec2Pep) -> None:
+def _predict_batch(
+    model: Spec2Pep, batch: Dict[str, torch.Tensor]
+) -> Tuple[List[psm.PepSpecMatch], int]:
     """
-    Set the model of a single-threaded prediction worker process.
+    Predict the peptides of one batch in a prediction thread.
 
     Parameters
     ----------
     model : Spec2Pep
-        The model, shared with the parent process through fork.
-    """
-    global _worker_model
-    _worker_model = model
-    torch.set_num_threads(1)
-    # Without this limit, the BLAS thread pool of each worker uses all cores.
-    threadpoolctl.threadpool_limits(1)
-
-
-def _predict_batch(
-    batch: Dict[str, torch.Tensor],
-) -> Tuple[List[psm.PepSpecMatch], int]:
-    """
-    Predict the peptides of one batch in a worker process.
-
-    Parameters
-    ----------
+        The model of the prediction thread.
     batch : Dict[str, torch.Tensor]
         A batch from the predict DataLoader.
 
@@ -1113,13 +1110,13 @@ def _predict_batch(
     Tuple[List[psm.PepSpecMatch], int]
         The predicted PSMs and the number of spectra without a prediction.
     """
-    _worker_model.n_missing_predictions = 0
+    model.n_missing_predictions = 0
     with torch.inference_mode():
-        psms = _worker_model.predict_step(batch)
-    # Parse the peptides here, so that the parent does not parse them all.
-    # The parent skips empty peptides and raises parse errors itself.
+        psms = model.predict_step(batch)
+    # Parse the peptides here, so that the main thread does not parse them
+    # all. It skips empty peptides and raises parse errors itself.
     for spec_match in psms:
         if spec_match.sequence:
             with contextlib.suppress(Exception):
                 spec_match.aa_sequence
-    return psms, _worker_model.n_missing_predictions
+    return psms, model.n_missing_predictions
