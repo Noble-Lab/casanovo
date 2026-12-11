@@ -73,6 +73,14 @@ For example, by setting `CUDA_VISIBLE_DEVICES=1,3`, only GPUs `1` and `3` will b
 
 Note that when using `CUDA_VISIBLE_DEVICES`, the GPU numbers (potentially to be specified under `devices`) are reset to consecutively increase from `0`.
 
+### How can I use all CPU cores when sequencing without a GPU?
+
+Use the `--cpus` option of `casanovo sequence`, for example `--cpus 16`.
+Casanovo then predicts one batch per core at the same time, which is faster than one prediction with many threads.
+On CPUs, a `predict_batch_size` of 64 in the [config file](https://github.com/Noble-Lab/casanovo/blob/main/casanovo/config.yaml) is faster than the default.
+`--cpus` loads all spectra before the prediction starts, so memory use grows with the number of spectra; a smaller `predict_batch_size` does not change this.
+With `--cpus 1`, Casanovo counts the peaks of all spectra first and then loads the spectra batch by batch.
+
 **I see "NotImplementedError: The operator 'aten::index.Tensor'..." when using a Mac with an Apple Silicon chip.**
 
 Casanovo can leverage Apple's Metal Performance Shaders (MPS) on newer Mac computers, which requires that the `PYTORCH_ENABLE_MPS_FALLBACK` is set to `1`:

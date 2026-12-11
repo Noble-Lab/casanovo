@@ -18,6 +18,7 @@ from casanovo.denovo.model import (
     _calc_match_score,
     _peptide_score,
 )
+from casanovo.denovo.transformers import PeptideDecoder
 
 
 def test_forward_reverse():
@@ -1029,12 +1030,187 @@ def test_get_topk_beams(tiny_config):
 
     scores[:, step, :4] = torch.tensor([1.0, 2.0, 3.0, 4.0], device=device)
     finished = torch.tensor([True, False], device=device)
-    new_tokens, _ = model._get_topk_beams(
+    new_tokens, _, _ = model._get_topk_beams(
         tokens, scores, finished, batch, step
     )
 
     # only second beam should extend
     assert not torch.equal(new_tokens[0], new_tokens[1])
+
+
+def test_get_topk_beams_parents(tiny_config):
+    model = Spec2Pep(
+        n_beams=2,
+        tokenizer=depthcharge.tokenizers.peptides.PeptideTokenizer(
+            residues=Config(tiny_config).residues
+        ),
+    )
+    length = model.max_peptide_len + 1
+    vocab = len(model.tokenizer) + 1
+    tokens = torch.zeros((2, length), dtype=torch.int64)
+    scores = torch.zeros((2, length, vocab))
+    scores[1, 1, 1:3] = torch.tensor([3.0, 2.0])
+    finished = torch.tensor([False, False])
+
+    new_tokens, _, parents = model._get_topk_beams(
+        tokens, scores, finished, 1, 1
+    )
+
+    # Both new beams continue the second beam.
+    assert parents.tolist() == [1, 1]
+    assert new_tokens[:, 1].tolist() == [1, 2]
+
+
+def test_decode_step_matches_forward():
+    """Incremental decoding gives the same scores as a full forward pass."""
+    torch.manual_seed(0)
+    decoder = PeptideDecoder(
+        n_tokens=10, d_model=32, n_head=4, n_layers=2, padding_int=0
+    ).eval()
+    memory = torch.randn(3, 7, 32)
+    mem_mask = torch.zeros(3, 7, dtype=torch.bool)
+    mem_mask[1, 5:] = True
+    precursors = torch.tensor([[1000.0, 2, 501.0]] * 3)
+    tokens = torch.randint(1, 10, (3, 5))
+
+    with torch.no_grad():
+        expected = decoder(
+            tokens,
+            precursors,
+            memory=memory,
+            memory_key_padding_mask=mem_mask,
+        )
+        scores, cache = decoder.start_decoding(precursors, memory, mem_mask)
+        steps = [scores]
+        for i in range(tokens.shape[1]):
+            steps.append(decoder.decode_step(tokens[:, i], cache))
+        torch.testing.assert_close(torch.stack(steps, dim=1), expected)
+
+        # Continue decoding after reordering and repeating sequences.
+        rows = torch.tensor([2, 0, 0])
+        new_token = torch.tensor([1, 2, 3])
+        expected = decoder(
+            torch.cat([tokens[rows], new_token[:, None]], dim=1),
+            precursors[rows],
+            memory=memory[rows],
+            memory_key_padding_mask=mem_mask[rows],
+        )
+        torch.testing.assert_close(
+            decoder.decode_step(new_token, cache.select(rows)),
+            expected[:, -1],
+        )
+
+        # Dropping a sequence keeps the cross-attention rows of the others.
+        rows = torch.tensor([0, 2])
+        lazy = cache.select(rows)
+        assert lazy.memory_rows.tolist() == [0, 2]
+        assert all(
+            lazy_k.data_ptr() == k.data_ptr()
+            for (lazy_k, _), (k, _) in zip(lazy.cross_kv, cache.cross_kv)
+        )
+        assert cache.select(torch.arange(3)) is cache
+        expected = decoder(
+            torch.cat([tokens[rows], new_token[:2, None]], dim=1),
+            precursors[rows],
+            memory=memory[rows],
+            memory_key_padding_mask=mem_mask[rows],
+        )
+        torch.testing.assert_close(
+            decoder.decode_step(new_token[:2], lazy), expected[:, -1]
+        )
+
+        # Start decoding from the tokens decoded so far.
+        rows = torch.tensor([2, 0, 0])
+        expected = decoder(
+            torch.cat([tokens[rows], new_token[:, None]], dim=1),
+            precursors[rows],
+            memory=memory[rows],
+            memory_key_padding_mask=mem_mask[rows],
+        )
+        scores, _ = decoder.start_decoding(
+            precursors[rows],
+            memory[rows],
+            mem_mask[rows],
+            torch.cat([tokens[rows], new_token[:, None]], dim=1),
+        )
+        torch.testing.assert_close(scores, expected[:, -1])
+
+        # Padding tokens are not attended to, as in a full forward pass.
+        padded = tokens.clone()
+        padded[0, 0] = padded[2, 2] = 0
+        expected = decoder(
+            padded,
+            precursors,
+            memory=memory,
+            memory_key_padding_mask=mem_mask,
+        )
+        scores, cache = decoder.start_decoding(
+            precursors, memory, mem_mask, padded
+        )
+        torch.testing.assert_close(scores, expected[:, -1])
+        torch.testing.assert_close(
+            decoder.decode_step(new_token, cache.select(rows)),
+            decoder(
+                torch.cat([padded[rows], new_token[:, None]], dim=1),
+                precursors[rows],
+                memory=memory[rows],
+                memory_key_padding_mask=mem_mask[rows],
+            )[:, -1],
+        )
+
+        # Loading weights drops the cached positional encodings.
+        assert decoder._position_encodings
+        decoder.load_state_dict(decoder.state_dict())
+        assert "_position_encodings" not in decoder.__dict__
+
+
+def test_beam_search_decode_without_cache(monkeypatch):
+    """Beam search without the decoder cache gives the same peptides."""
+    torch.manual_seed(0)
+    model = Spec2Pep(dim_model=16, n_head=2, n_layers=1, n_beams=2).eval()
+    mzs = torch.sort(torch.rand(5, 12) * 1000, dim=1).values
+    intensities = torch.rand(5, 12)
+    precursors = torch.tensor([[1000.0, 2, 501.0]] * 5)
+
+    with torch.no_grad():
+        expected = model.beam_search_decode(mzs, intensities, precursors)
+        monkeypatch.setattr(model, "_use_decoder_cache", lambda _: False)
+        uncached = model.beam_search_decode(mzs, intensities, precursors)
+    assert [[p[2] for p in s] for s in uncached] == [
+        [p[2] for p in s] for s in expected
+    ]
+    for s, t in zip(uncached, expected):
+        for p, q in zip(s, t):
+            assert p[0] == pytest.approx(q[0], abs=1e-5)
+
+
+def test_encode_in_chunks():
+    """Encoding in chunks gives the same memory as one encoder call."""
+    torch.manual_seed(0)
+    model = Spec2Pep(dim_model=16, n_head=2, n_layers=1).eval()
+    mzs = torch.sort(torch.rand(20, 12) * 1000, dim=1).values
+    mzs[3:, 9:] = 0.0
+    mzs[10:, 5:] = 0.0
+    intensities = torch.rand(20, 12) * (mzs > 0)
+
+    with torch.no_grad():
+        expected, expected_mask = model.encoder(mzs, intensities)
+        memories, mem_masks = model._encode(mzs, intensities)
+    assert torch.equal(mem_masks, expected_mask)
+    torch.testing.assert_close(memories[~mem_masks], expected[~expected_mask])
+
+
+def test_zero_subnormal_weights():
+    """Subnormal weights, except in embeddings, are set to zero."""
+    model = Spec2Pep(dim_model=8, n_head=1, n_layers=1)
+    tiny = torch.finfo(torch.float32).tiny
+    values = torch.tensor([tiny / 2, -tiny / 4, tiny, 0.5])
+    with torch.no_grad():
+        model.decoder.final.weight[0, :4] = values
+        model.decoder.token_encoder.weight[1, :4] = values
+    model.zero_subnormal_weights()
+    assert model.decoder.final.weight[0, :4].tolist() == [0.0, 0.0, tiny, 0.5]
+    assert torch.equal(model.decoder.token_encoder.weight[1, :4], values)
 
 
 def test_beam_search_decode_early_termination(tiny_config):

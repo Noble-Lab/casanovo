@@ -1,14 +1,182 @@
 """Transformer encoder and decoder for the de novo sequencing task."""
 
+import dataclasses
+import threading
 from collections.abc import Callable
 
 import torch
+import torch.nn.functional as F
 from depthcharge.encoders import FloatEncoder, PeakEncoder, PositionalEncoder
 from depthcharge.tokenizers import Tokenizer
 from depthcharge.transformers import (
     AnalyteTransformerDecoder,
     SpectrumTransformerEncoder,
 )
+
+
+@dataclasses.dataclass
+class DecoderCache:
+    """
+    Attention keys and values for incremental decoding.
+
+    Parameters
+    ----------
+    self_kv : list of tuple of torch.Tensor
+        Per layer, the self-attention keys and values of all decoded
+        positions, of shape (n_sequences, n_head, n_positions, d_head).
+    cross_kv : list of tuple of torch.Tensor
+        Per layer, the cross-attention keys and values of the memory,
+        of shape (n_sequences, n_head, n_peaks, d_head).
+    memory_mask : torch.Tensor of shape (n_sequences, 1, 1, n_peaks)
+        True for the memory positions that can be attended to.
+    memory_rows : torch.Tensor of shape (n_sequences,), optional
+        The row of ``cross_kv`` and ``memory_mask`` for each sequence.
+        The default is row i for sequence i.
+    self_mask : torch.Tensor of shape (n_sequences, 1, 1, n_positions)
+        True for the decoded positions that can be attended to, that is
+        all positions except padding tokens. The default is all
+        positions.
+    """
+
+    self_kv: list[tuple[torch.Tensor, torch.Tensor]]
+    cross_kv: list[tuple[torch.Tensor, torch.Tensor]]
+    memory_mask: torch.Tensor
+    memory_rows: torch.Tensor | None = None
+    self_mask: torch.Tensor | None = None
+
+    def select(self, rows: torch.Tensor) -> "DecoderCache":
+        """
+        Return a cache with the given sequences, in the given order.
+
+        Parameters
+        ----------
+        rows : torch.Tensor of shape (n_selected,)
+            Indices of the sequences to keep. Indices can repeat.
+
+        Returns
+        -------
+        DecoderCache
+            The cache of the selected sequences.
+        """
+        selected = _script(_select_rows)(
+            self.self_kv,
+            self.cross_kv,
+            self.memory_mask,
+            self.memory_rows,
+            self.self_mask,
+            rows,
+        )
+        return self if selected is None else DecoderCache(*selected)
+
+
+def _select_rows(
+    self_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    cross_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    memory_mask: torch.Tensor,
+    memory_rows: torch.Tensor | None,
+    self_mask: torch.Tensor | None,
+    rows: torch.Tensor,
+) -> (
+    tuple[
+        list[tuple[torch.Tensor, torch.Tensor]],
+        list[tuple[torch.Tensor, torch.Tensor]],
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]
+    | None
+):
+    """Select cache rows, see DecoderCache.select. None means all rows."""
+    n_rows = self_kv[0][0].shape[0]
+    if rows.shape[0] == n_rows and torch.equal(
+        rows, torch.arange(n_rows, device=rows.device)
+    ):
+        return None
+    new_self_kv = [(k[rows], v[rows]) for k, v in self_kv]
+    if self_mask is not None:
+        self_mask = self_mask[rows]
+    if memory_rows is not None:
+        rows = memory_rows[rows]
+    # Copying the cross-attention keys and values is expensive, so unused
+    # rows stay until less than half of the rows are in use.
+    if 2 * rows.shape[0] >= memory_mask.shape[0] and bool(
+        torch.all(rows[1:] > rows[:-1])
+    ):
+        return new_self_kv, cross_kv, memory_mask, rows, self_mask
+    new_cross_kv = [(k[rows], v[rows]) for k, v in cross_kv]
+    return new_self_kv, new_cross_kv, memory_mask[rows], None, self_mask
+
+
+def _decode_layers(
+    embedding: torch.Tensor,
+    position_encoding: torch.Tensor,
+    self_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    cross_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    memory_mask: torch.Tensor,
+    memory_rows: torch.Tensor | None,
+    self_mask: torch.Tensor | None,
+    weights: list[list[torch.Tensor]],
+    final: list[torch.Tensor],
+    n_head: int,
+) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+    """
+    Score the next token through post-norm decoder layers in eval mode.
+
+    ``weights`` holds per layer the self-attention input and output
+    projections, the cross-attention input and output projections, the
+    two feed-forward layers and the three layer norms. ``final`` holds
+    the weight and bias of the output layer.
+    """
+    x = embedding[:, None, :] + position_encoding
+    n, d = x.shape[0], x.shape[2]
+    d_head = d // n_head
+    new_self_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for i, w in enumerate(weights):
+        q, k, v = F.linear(x, w[0], w[1]).chunk(3, dim=-1)
+        k_cache, v_cache = self_kv[i]
+        k = torch.cat(
+            [k_cache, k.view(n, 1, n_head, d_head).transpose(1, 2)], dim=2
+        )
+        v = torch.cat(
+            [v_cache, v.view(n, 1, n_head, d_head).transpose(1, 2)], dim=2
+        )
+        new_self_kv.append((k, v))
+        q = q.view(n, 1, n_head, d_head).transpose(1, 2)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=self_mask)
+        out = F.linear(out.transpose(1, 2).flatten(2), w[2], w[3])
+        x = F.layer_norm(x + out, [d], w[12], w[13], 1e-5)
+
+        q = F.linear(x, w[4][:d], w[5][:d])
+        q = q.view(n, 1, n_head, d_head).transpose(1, 2)
+        k, v = cross_kv[i]
+        if memory_rows is None:
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=memory_mask
+            )
+        else:
+            q_all = q.new_zeros([k.shape[0], n_head, 1, d_head])
+            q_all[memory_rows] = q
+            out = F.scaled_dot_product_attention(
+                q_all, k, v, attn_mask=memory_mask
+            )[memory_rows]
+        out = F.linear(out.transpose(1, 2).flatten(2), w[6], w[7])
+        x = F.layer_norm(x + out, [d], w[14], w[15], 1e-5)
+
+        out = F.linear(F.relu(F.linear(x, w[8], w[9])), w[10], w[11])
+        x = F.layer_norm(x + out, [d], w[16], w[17], 1e-5)
+    return F.linear(x[:, 0], final[0], final[1]), new_self_kv
+
+
+_scripted = {}
+_script_lock = threading.Lock()
+
+
+def _script(fn):
+    """Compile a function once with TorchScript."""
+    with _script_lock:
+        if fn not in _scripted:
+            _scripted[fn] = torch.jit.script(fn)
+    return _scripted[fn]
 
 
 class PeptideDecoder(AnalyteTransformerDecoder):
@@ -112,6 +280,162 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         charges = self.charge_encoder(precursors[:, 1].int() - 1)
         precursors = masses + charges
         return precursors
+
+    def start_decoding(
+        self,
+        precursors: torch.Tensor,
+        memory: torch.Tensor,
+        memory_key_padding_mask: torch.Tensor,
+        tokens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, DecoderCache]:
+        """
+        Score the next token and create the cache to decode the rest.
+
+        The scores are the same as the last position from ``forward``.
+
+        Parameters
+        ----------
+        precursors : torch.Tensor of shape (n_sequences, 3)
+            Precursor information.
+        memory : torch.Tensor of shape (n_sequences, n_peaks, d_model)
+            The representations from the spectrum encoder.
+        memory_key_padding_mask : torch.Tensor of shape
+            (n_sequences, n_peaks)
+            True for the memory positions that are padding.
+        tokens : torch.Tensor of shape (n_sequences, n_decoded), optional
+            The tokens decoded so far. The default is no tokens.
+
+        Returns
+        -------
+        scores : torch.Tensor of shape (n_sequences, n_tokens)
+            The raw scores for the next token.
+        cache : DecoderCache
+            The cache to pass to ``decode_step``.
+        """
+        n_head, d_head = self.nhead, self.d_model // self.nhead
+        no_keys = memory.new_empty(memory.shape[0], n_head, 0, d_head)
+        self_kv, cross_kv = [], []
+        for layer in self.transformer_decoder.layers:
+            cross_attn = layer.multihead_attn
+            _, w_k, w_v = cross_attn.in_proj_weight.chunk(3)
+            _, b_k, b_v = cross_attn.in_proj_bias.chunk(3)
+            k = self._split_heads(F.linear(memory, w_k, b_k))
+            v = self._split_heads(F.linear(memory, w_v, b_v))
+            self_kv.append((no_keys, no_keys))
+            cross_kv.append((k, v))
+        cache = DecoderCache(
+            self_kv, cross_kv, ~memory_key_padding_mask[:, None, None, :]
+        )
+
+        global_token = self.global_token_hook(None, precursors)
+        scores = self._score_next(global_token, cache)
+        if tokens is not None:
+            for token in tokens.T:
+                scores = self.decode_step(token, cache)
+        return scores, cache
+
+    def decode_step(
+        self, tokens: torch.Tensor, cache: DecoderCache
+    ) -> torch.Tensor:
+        """
+        Score the next token from the last decoded token.
+
+        The scores are the same as the last position from ``forward``.
+        The cache is updated in place.
+
+        Parameters
+        ----------
+        tokens : torch.Tensor of shape (n_sequences,)
+            The last decoded token of each sequence.
+        cache : DecoderCache
+            The cache from ``start_decoding`` or the previous step.
+
+        Returns
+        -------
+        torch.Tensor of shape (n_sequences, n_tokens)
+            The raw scores for the next token.
+        """
+        # Like ``forward``, do not attend to padding tokens.
+        not_padding = tokens != self.token_encoder.padding_idx
+        if cache.self_mask is not None or not bool(not_padding.all()):
+            if cache.self_mask is None:
+                n_decoded = cache.self_kv[0][0].shape[2]
+                cache.self_mask = not_padding.new_ones(
+                    len(tokens), 1, 1, n_decoded
+                )
+            cache.self_mask = torch.cat(
+                [cache.self_mask, not_padding[:, None, None, None]], dim=-1
+            )
+        return self._score_next(self.token_encoder(tokens), cache)
+
+    def _score_next(
+        self, embedding: torch.Tensor, cache: DecoderCache
+    ) -> torch.Tensor:
+        """Run one position through the post-norm layers in eval mode."""
+        n_decoded = cache.self_kv[0][0].shape[2]
+        position_encoding = self._position_encoding(n_decoded, embedding)
+        # One TorchScript call runs all layers without the GIL, so that beam
+        # search scales across threads.
+        weights = [
+            [
+                layer.self_attn.in_proj_weight,
+                layer.self_attn.in_proj_bias,
+                layer.self_attn.out_proj.weight,
+                layer.self_attn.out_proj.bias,
+                layer.multihead_attn.in_proj_weight,
+                layer.multihead_attn.in_proj_bias,
+                layer.multihead_attn.out_proj.weight,
+                layer.multihead_attn.out_proj.bias,
+                layer.linear1.weight,
+                layer.linear1.bias,
+                layer.linear2.weight,
+                layer.linear2.bias,
+                layer.norm1.weight,
+                layer.norm1.bias,
+                layer.norm2.weight,
+                layer.norm2.bias,
+                layer.norm3.weight,
+                layer.norm3.bias,
+            ]
+            for layer in self.transformer_decoder.layers
+        ]
+        scores, cache.self_kv = _script(_decode_layers)(
+            embedding,
+            position_encoding,
+            cache.self_kv,
+            cache.cross_kv,
+            cache.memory_mask,
+            cache.memory_rows,
+            cache.self_mask,
+            weights,
+            [self.final.weight, self.final.bias],
+            self.nhead,
+        )
+        return scores
+
+    def _position_encoding(
+        self, position: int, like: torch.Tensor
+    ) -> torch.Tensor:
+        """The positional encoding of one position, of shape (1, 1, d)."""
+        key = (position, like.dtype, like.device)
+        cache = self.__dict__.setdefault("_position_encodings", {})
+        if key not in cache or torch.is_grad_enabled():
+            # The positional encoder adds its encoding to the input.
+            zeros = like.new_zeros(1, position + 1, like.shape[-1])
+            encoding = self.positional_encoder(zeros)[:, -1:]
+            if any(True for _ in self.positional_encoder.parameters()):
+                return encoding
+            cache[key] = encoding
+        return cache[key]
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        """Drop the cached positional encodings when weights are loaded."""
+        self.__dict__.pop("_position_encodings", None)
+        super()._load_from_state_dict(*args, **kwargs)
+
+    def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
+        """(n, length, d_model) -> (n, n_head, length, d_head)."""
+        return x.unflatten(-1, (self.nhead, -1)).transpose(1, 2)
 
 
 class SpectrumEncoder(SpectrumTransformerEncoder):

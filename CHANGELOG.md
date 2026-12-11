@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - The end-of-run sequencing report now includes additional score thresholds between 0.5 and 0.9 and excludes 0.95 and 0.99, selected based on full MassIVE-KB and multi-enzyme test runs. It also reports throughput in distinct spectra per second and labels score-distribution counts as PSMs.
 - Added the `replace_n_and_q_deamidated_with_d_and_e` config option, which replaces deamidated N and Q residues with D and E residues, because they are indistinguishable by de novo sequencing.
 - The number of spectra that receive no prediction because beam search did not return a valid peptide is now counted and logged at the end of a sequencing run.
+- The `--cpus` option of `sequence` predicts several batches at the same time, one per CPU core. This is faster than one prediction with many threads. It needs `accelerator: cpu` and `precision: "32-true"`; other configurations, such as GPUs, predict one batch at a time.
 - When sequencing with `--evaluate`, the ground truth sequence and the precision and coverage at each prediction are added as columns to the mzTab output, and the average precision (area under the precision-coverage curve) is reported in the end-of-run report.
 
 ### Changed
@@ -20,6 +21,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `val_check_interval` now accepts a float in `[0, 1]` to validate at a fraction of each training epoch, in addition to an integer number of training steps.
 - Beam search is sped up by caching finished beams and selecting the top-scoring beam fully on the GPU.
 - `--load_all_states` was renamed to `--continue_training`. 
+- Subnormal weights, except in embeddings, are set to zero when a model is loaded for sequencing or database search. Subnormal weights in the released checkpoints made sequencing on CPUs about eight times slower.
+- Beam search caches the attention keys and values of the decoder and decodes only the newest token at each step, which makes sequencing on CPUs two to three times faster. On GPUs, beam search runs the full decoder at each step as before, because the cache would need more GPU memory.
+- Peptide modifications in the mzTab output are parsed once per distinct modification instead of once per peptide.
+- On CPUs, the encoder processes eight spectra at a time, and the decoder copies its attention keys and values less often. This makes sequencing of timsTOF data about 1.3 times faster.
+- Sequencing batches spectra with similar numbers of peaks, which reduces padding. This makes sequencing of timsTOF data about 2.7 times faster.
+- The decoder layers and the beam search steps run in TorchScript. With `--cpus` and glibc, freed memory stays in the process during prediction. This makes sequencing of timsTOF data with `--cpus 28` about 1.5 times faster.
 
 ### Fixed
 
