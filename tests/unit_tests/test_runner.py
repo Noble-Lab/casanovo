@@ -1185,3 +1185,10 @@ def test_predict_in_threads_error():
         with pytest.raises(RuntimeError, match="prediction failed"):
             ModelRunner._predict_in_threads(runner, batches, 2)
     assert torch.get_num_threads() == n_threads
+
+
+def test_keep_freed_memory():
+    """The memory options are set and restored without errors."""
+    with model_runner._keep_freed_memory():
+        data = torch.ones(2**22)
+    assert data.sum() == 2**22

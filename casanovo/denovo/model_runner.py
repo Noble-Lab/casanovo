@@ -4,6 +4,7 @@ model."""
 import concurrent.futures
 import contextlib
 import copy
+import ctypes
 import glob
 import logging
 import math
@@ -491,7 +492,7 @@ class ModelRunner:
         )
         try:
             # The BLAS library has its own thread pool.
-            with threadpoolctl.threadpool_limits(1):
+            with threadpoolctl.threadpool_limits(1), _keep_freed_memory():
                 for psms, n_missing in tqdm.tqdm(
                     pool.map(predict, batches),
                     total=len(batches),
@@ -1090,6 +1091,33 @@ def _get_peak_filenames(
         )
 
     return sorted(list(found_files))
+
+
+@contextlib.contextmanager
+def _keep_freed_memory():
+    """
+    Keep freed memory in the process while the threads predict.
+
+    By default, glibc gives large blocks back to the operating system,
+    and the threads then lose time to page faults. This has no effect
+    with other C libraries.
+    """
+    try:
+        libc = ctypes.CDLL(None)
+        libc.gnu_get_libc_version  # Only glibc has this function.
+        mallopt = libc.mallopt
+    except (AttributeError, OSError, TypeError):
+        yield
+        return
+    # The mallopt parameters and their glibc defaults.
+    m_trim_threshold, m_mmap_max = -1, -4
+    mallopt(m_mmap_max, 0)
+    mallopt(m_trim_threshold, 256 * 1024**2)
+    try:
+        yield
+    finally:
+        mallopt(m_mmap_max, 65536)
+        mallopt(m_trim_threshold, 128 * 1024)
 
 
 def _predict_batch(

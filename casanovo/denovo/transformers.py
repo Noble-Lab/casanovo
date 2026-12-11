@@ -1,6 +1,7 @@
 """Transformer encoder and decoder for the de novo sequencing task."""
 
 import dataclasses
+import threading
 from collections.abc import Callable
 
 import torch
@@ -52,25 +53,127 @@ class DecoderCache:
         DecoderCache
             The cache of the selected sequences.
         """
-        n_rows = len(self.self_kv[0][0])
-        if len(rows) == n_rows and torch.equal(
-            rows, torch.arange(n_rows, device=rows.device)
-        ):
-            return self
-        self_kv = [(k[rows], v[rows]) for k, v in self.self_kv]
-        if self.memory_rows is not None:
-            rows = self.memory_rows[rows]
-        # Copying the cross-attention keys and values is expensive, so unused
-        # rows stay until less than half of the rows are in use.
-        if 2 * len(rows) >= len(self.memory_mask) and torch.all(
-            rows[1:] > rows[:-1]
-        ):
-            return DecoderCache(self_kv, self.cross_kv, self.memory_mask, rows)
-        return DecoderCache(
-            self_kv,
-            [(k[rows], v[rows]) for k, v in self.cross_kv],
-            self.memory_mask[rows],
+        selected = _get_select_rows()(
+            self.self_kv,
+            self.cross_kv,
+            self.memory_mask,
+            self.memory_rows,
+            rows,
         )
+        return self if selected is None else DecoderCache(*selected)
+
+
+def _select_rows(
+    self_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    cross_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    memory_mask: torch.Tensor,
+    memory_rows: torch.Tensor | None,
+    rows: torch.Tensor,
+) -> (
+    tuple[
+        list[tuple[torch.Tensor, torch.Tensor]],
+        list[tuple[torch.Tensor, torch.Tensor]],
+        torch.Tensor,
+        torch.Tensor | None,
+    ]
+    | None
+):
+    """Select cache rows, see DecoderCache.select. None means all rows."""
+    n_rows = self_kv[0][0].shape[0]
+    if rows.shape[0] == n_rows and torch.equal(
+        rows, torch.arange(n_rows, device=rows.device)
+    ):
+        return None
+    new_self_kv = [(k[rows], v[rows]) for k, v in self_kv]
+    if memory_rows is not None:
+        rows = memory_rows[rows]
+    # Copying the cross-attention keys and values is expensive, so unused
+    # rows stay until less than half of the rows are in use.
+    if 2 * rows.shape[0] >= memory_mask.shape[0] and bool(
+        torch.all(rows[1:] > rows[:-1])
+    ):
+        return new_self_kv, cross_kv, memory_mask, rows
+    new_cross_kv = [(k[rows], v[rows]) for k, v in cross_kv]
+    return new_self_kv, new_cross_kv, memory_mask[rows], None
+
+
+def _decode_layers(
+    embedding: torch.Tensor,
+    position_encoding: torch.Tensor,
+    self_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    cross_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    memory_mask: torch.Tensor,
+    memory_rows: torch.Tensor | None,
+    weights: list[list[torch.Tensor]],
+    final: list[torch.Tensor],
+    n_head: int,
+) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+    """
+    Score the next token through post-norm decoder layers in eval mode.
+
+    ``weights`` holds per layer the self-attention input and output
+    projections, the cross-attention input and output projections, the
+    two feed-forward layers and the three layer norms. ``final`` holds
+    the weight and bias of the output layer.
+    """
+    x = embedding[:, None, :] + position_encoding
+    n, d = x.shape[0], x.shape[2]
+    d_head = d // n_head
+    new_self_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for i, w in enumerate(weights):
+        q, k, v = F.linear(x, w[0], w[1]).chunk(3, dim=-1)
+        k_cache, v_cache = self_kv[i]
+        k = torch.cat(
+            [k_cache, k.view(n, 1, n_head, d_head).transpose(1, 2)], dim=2
+        )
+        v = torch.cat(
+            [v_cache, v.view(n, 1, n_head, d_head).transpose(1, 2)], dim=2
+        )
+        new_self_kv.append((k, v))
+        q = q.view(n, 1, n_head, d_head).transpose(1, 2)
+        out = F.scaled_dot_product_attention(q, k, v)
+        out = F.linear(out.transpose(1, 2).flatten(2), w[2], w[3])
+        x = F.layer_norm(x + out, [d], w[12], w[13], 1e-5)
+
+        q = F.linear(x, w[4][:d], w[5][:d])
+        q = q.view(n, 1, n_head, d_head).transpose(1, 2)
+        k, v = cross_kv[i]
+        if memory_rows is None:
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=memory_mask
+            )
+        else:
+            q_all = q.new_zeros([k.shape[0], n_head, 1, d_head])
+            q_all[memory_rows] = q
+            out = F.scaled_dot_product_attention(
+                q_all, k, v, attn_mask=memory_mask
+            )[memory_rows]
+        out = F.linear(out.transpose(1, 2).flatten(2), w[6], w[7])
+        x = F.layer_norm(x + out, [d], w[14], w[15], 1e-5)
+
+        out = F.linear(F.relu(F.linear(x, w[8], w[9])), w[10], w[11])
+        x = F.layer_norm(x + out, [d], w[16], w[17], 1e-5)
+    return F.linear(x[:, 0], final[0], final[1]), new_self_kv
+
+
+_scripted = {}
+_script_lock = threading.Lock()
+
+
+def _script(fn):
+    """Compile a decoding function once with TorchScript."""
+    with _script_lock:
+        if fn not in _scripted:
+            _scripted[fn] = torch.jit.script(fn)
+    return _scripted[fn]
+
+
+def _get_decode_layers():
+    return _script(_decode_layers)
+
+
+def _get_select_rows():
+    return _script(_select_rows)
 
 
 class PeptideDecoder(AnalyteTransformerDecoder):
@@ -256,11 +359,53 @@ class PeptideDecoder(AnalyteTransformerDecoder):
     ) -> torch.Tensor:
         """Run one position through the post-norm layers in eval mode."""
         n_decoded = cache.self_kv[0][0].shape[2]
-        x = embedding[:, None, :]
-        # The positional encoder adds its encoding to the input.
-        zeros = x.new_zeros(1, n_decoded + 1, x.shape[2])
-        x = x + self.positional_encoder(zeros)[:, -1:]
-        for i, layer in enumerate(self.transformer_decoder.layers):
+        position_encoding = self._position_encoding(n_decoded, embedding)
+        layers = self.transformer_decoder.layers
+        if all(
+            not layer.norm_first
+            and layer.activation is F.relu
+            and layer.norm1.eps == layer.norm2.eps == layer.norm3.eps == 1e-5
+            for layer in layers
+        ):
+            # One TorchScript call runs all layers without the GIL, so
+            # that beam search scales across threads.
+            weights = [
+                [
+                    layer.self_attn.in_proj_weight,
+                    layer.self_attn.in_proj_bias,
+                    layer.self_attn.out_proj.weight,
+                    layer.self_attn.out_proj.bias,
+                    layer.multihead_attn.in_proj_weight,
+                    layer.multihead_attn.in_proj_bias,
+                    layer.multihead_attn.out_proj.weight,
+                    layer.multihead_attn.out_proj.bias,
+                    layer.linear1.weight,
+                    layer.linear1.bias,
+                    layer.linear2.weight,
+                    layer.linear2.bias,
+                    layer.norm1.weight,
+                    layer.norm1.bias,
+                    layer.norm2.weight,
+                    layer.norm2.bias,
+                    layer.norm3.weight,
+                    layer.norm3.bias,
+                ]
+                for layer in layers
+            ]
+            scores, cache.self_kv = _get_decode_layers()(
+                embedding,
+                position_encoding,
+                cache.self_kv,
+                cache.cross_kv,
+                cache.memory_mask,
+                cache.memory_rows,
+                weights,
+                [self.final.weight, self.final.bias],
+                self.nhead,
+            )
+            return scores
+        x = embedding[:, None, :] + position_encoding
+        for i, layer in enumerate(layers):
             self_attn = layer.self_attn
             q, k, v = F.linear(
                 x, self_attn.in_proj_weight, self_attn.in_proj_bias
@@ -293,6 +438,21 @@ class PeptideDecoder(AnalyteTransformerDecoder):
             out = layer.linear2(layer.activation(layer.linear1(x)))
             x = layer.norm3(x + out)
         return self.final(x[:, 0])
+
+    def _position_encoding(
+        self, position: int, like: torch.Tensor
+    ) -> torch.Tensor:
+        """The positional encoding of one position, of shape (1, 1, d)."""
+        key = (position, like.dtype, like.device)
+        cache = self.__dict__.setdefault("_position_encodings", {})
+        if key not in cache or torch.is_grad_enabled():
+            # The positional encoder adds its encoding to the input.
+            zeros = like.new_zeros(1, position + 1, like.shape[-1])
+            encoding = self.positional_encoder(zeros)[:, -1:]
+            if any(True for _ in self.positional_encoder.parameters()):
+                return encoding
+            cache[key] = encoding
+        return cache[key]
 
     @staticmethod
     def _attend(

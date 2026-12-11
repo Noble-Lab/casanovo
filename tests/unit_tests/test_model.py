@@ -1104,7 +1104,10 @@ def test_decode_step_matches_forward():
         rows = torch.tensor([0, 2])
         lazy = cache.select(rows)
         assert lazy.memory_rows.tolist() == [0, 2]
-        assert lazy.cross_kv is cache.cross_kv
+        assert all(
+            lazy_k.data_ptr() == k.data_ptr()
+            for (lazy_k, _), (k, _) in zip(lazy.cross_kv, cache.cross_kv)
+        )
         assert cache.select(torch.arange(3)) is cache
         expected = decoder(
             torch.cat([tokens[rows], new_token[:2, None]], dim=1),

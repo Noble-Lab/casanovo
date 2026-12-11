@@ -4,6 +4,7 @@ import collections
 import inspect
 import itertools
 import logging
+import threading
 import warnings
 from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple, Union
 
@@ -23,6 +24,227 @@ from . import evaluate
 # On CPUs, encoding a few spectra at a time keeps the attention matrices
 # small, which avoids costly memory allocations.
 _CPU_ENCODER_CHUNK = 8
+
+
+def _finish_beams(
+    tokens: torch.Tensor,
+    step: int,
+    stop_token: int,
+    nterm_idx: torch.Tensor,
+    reverse: bool,
+    min_peptide_len: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Find the finished and the discarded beams, see Spec2Pep."""
+    device = tokens.device
+    batch_size = tokens.shape[0]
+    current_tokens = tokens[:, step]
+
+    finished_beams = torch.zeros(batch_size, dtype=torch.bool, device=device)
+    ends_stop_token = current_tokens == stop_token
+    finished_beams[ends_stop_token] = True
+
+    discarded_beams = torch.zeros(batch_size, dtype=torch.bool, device=device)
+    discarded_beams[current_tokens == 0] = True
+
+    # At step 0 the single token is at the position where an N-terminal
+    # modification is allowed under either token order.
+    if step > 0:
+        final_pos = torch.full(
+            [batch_size], step, dtype=torch.long, device=device
+        )
+        final_pos[ends_stop_token] = step - 1
+        token_is_nterm = torch.isin(tokens, nterm_idx)
+        num_modifications = token_is_nterm.sum(dim=1)
+        has_n_term = num_modifications > 0
+        if bool(torch.any(has_n_term)):
+            multiple_mods = num_modifications[has_n_term] > 1
+            # A reversed tokenizer emits the N-terminal modification last.
+            if reverse:
+                internal_mods = ~token_is_nterm[
+                    has_n_term, final_pos[has_n_term]
+                ]
+            else:
+                internal_mods = ~token_is_nterm[has_n_term, 0]
+            discarded_beams[has_n_term] = discarded_beams[has_n_term] | (
+                multiple_mods | internal_mods
+            )
+
+    peptide_lens = torch.full(
+        [batch_size], step + 1, dtype=torch.long, device=device
+    )
+    peptide_lens[ends_stop_token] = peptide_lens[ends_stop_token] - 1
+    too_short = peptide_lens < min_peptide_len
+    discarded_beams[too_short & finished_beams] = True
+    return finished_beams, discarded_beams
+
+
+def _cache_finished_beams(
+    tokens: torch.Tensor,
+    scores: torch.Tensor,
+    step: int,
+    beams_to_cache: torch.Tensor,
+    cache_tokens: torch.Tensor,
+    cache_scores: torch.Tensor,
+) -> None:
+    """Store the finished beams in the caches, see Spec2Pep."""
+    batch, beam = cache_tokens.shape[0], cache_tokens.shape[1]
+    vocab = scores.shape[-1]
+    tokens_bsl = tokens.view(batch, beam, -1)[:, :, : step + 1]
+    scores_view = scores[:, : step + 1, :].view(batch, beam, step + 1, vocab)
+    smx = torch.softmax(scores_view.transpose(2, 3), 2).transpose(2, 3)
+    raw_scores = smx.gather(3, tokens_bsl.unsqueeze(-1)).squeeze(-1)
+    write_mask = beams_to_cache.view(batch, beam, 1)
+    cache_tokens[:, :, step, : step + 1] = torch.where(
+        write_mask, tokens_bsl, cache_tokens[:, :, step, : step + 1]
+    )
+    cache_scores[:, :, step, : step + 1] = torch.where(
+        write_mask, raw_scores, cache_scores[:, :, step, : step + 1]
+    )
+
+
+def _get_topk_beams(
+    tokens: torch.Tensor,
+    scores: torch.Tensor,
+    finished_beams: torch.Tensor,
+    batch: int,
+    beam: int,
+    step: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Select the top-k beams to continue, see Spec2Pep."""
+    length, vocab = scores.shape[1], scores.shape[2]
+    device = tokens.device
+    # (B S) L -> B L S and (B S) L V -> B L V S.
+    tokens = tokens.view(batch, beam, length).permute(0, 2, 1)
+    scores = scores.view(batch, beam, length, vocab).permute(0, 2, 3, 1)
+
+    prev_tokens = tokens[:, :step, :].unsqueeze(2).expand(-1, -1, vocab, -1)
+    prev_scores = torch.gather(scores[:, :step, :, :], 2, prev_tokens)
+    prev_scores = (
+        prev_scores[:, :, 0, :]
+        .unsqueeze(2)
+        .expand(-1, -1, vocab, -1)
+        .reshape(batch, step, vocab * beam)
+    )
+
+    step_scores = torch.zeros(
+        [batch, step + 1, beam * vocab], device=device
+    ).type_as(scores)
+    step_scores[:, :step, :] = prev_scores
+    step_scores[:, step, :] = scores[:, step, :, :].reshape(batch, -1)
+
+    # Mask the finished beams, and the padding token 0 by default.
+    active_mask = (~finished_beams.reshape(batch, beam).repeat(1, vocab)).to(
+        torch.float32
+    )
+    active_mask[:, :beam] = 1e-8
+    mean_scores = torch.nanmean(step_scores, dim=1)
+    _, top_idx = torch.topk(mean_scores * active_mask, beam, dim=1)
+
+    v_idx = torch.div(top_idx, beam, rounding_mode="floor").to(torch.long)
+    s_idx = (top_idx % beam).to(torch.long)
+    s_idx_flat = s_idx.reshape(-1)
+    b_idx = (
+        torch.arange(batch, device=device)
+        .unsqueeze(1)
+        .expand(-1, beam)
+        .reshape(-1)
+    )
+
+    tokens_new = tokens.clone()
+    tokens_new[:, :step, :] = (
+        prev_tokens[b_idx, :, 0, s_idx_flat]
+        .view(batch, beam, step)
+        .permute(0, 2, 1)
+    )
+    tokens_new[:, step, :] = v_idx
+
+    scores_new = scores.clone()
+    scores_new[:, : step + 1, :, :] = (
+        scores[b_idx, : step + 1, :, s_idx_flat]
+        .view(batch, beam, step + 1, vocab)
+        .permute(0, 2, 3, 1)
+    )
+
+    tokens_out = tokens_new.permute(0, 2, 1).reshape(batch * beam, length)
+    scores_out = scores_new.permute(0, 3, 1, 2).reshape(
+        batch * beam, length, vocab
+    )
+    parents = b_idx * beam + s_idx_flat
+    return tokens_out, scores_out, parents
+
+
+def _begin_step(
+    tokens: torch.Tensor,
+    scores: torch.Tensor,
+    step: int,
+    cache_tokens: torch.Tensor,
+    cache_scores: torch.Tensor,
+    cache_index: torch.Tensor,
+    stop_token: int,
+    nterm_idx: torch.Tensor,
+    reverse: bool,
+    min_peptide_len: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool, bool]:
+    """
+    Cache the finished beams and find the beams to continue.
+
+    Returns the finished beams, the active beams, their decoder cache
+    rows, whether all beams are finished, and whether a beam has no
+    decoder cache row.
+    """
+    finished_beams, discarded_beams = _finish_beams(
+        tokens, step, stop_token, nterm_idx, reverse, min_peptide_len
+    )
+    _cache_finished_beams(
+        tokens,
+        scores,
+        step,
+        finished_beams & ~discarded_beams,
+        cache_tokens,
+        cache_scores,
+    )
+    finished_beams = finished_beams | discarded_beams
+    if bool(torch.all(finished_beams)):
+        return finished_beams, cache_index, cache_index, True, False
+    active_beams = torch.nonzero(~finished_beams).squeeze(1)
+    rows = cache_index[active_beams]
+    return finished_beams, active_beams, rows, False, bool(torch.any(rows < 0))
+
+
+def _end_step(
+    tokens: torch.Tensor,
+    scores: torch.Tensor,
+    next_scores: torch.Tensor,
+    finished_beams: torch.Tensor,
+    active_beams: torch.Tensor,
+    cache_index: torch.Tensor,
+    batch: int,
+    beam: int,
+    step: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Score the active beams, keep the top-k and map their cache rows."""
+    scores[active_beams, step + 1, :] = next_scores.to(scores.dtype)
+    tokens, scores, parents = _get_topk_beams(
+        tokens, scores, finished_beams, batch, beam, step + 1
+    )
+    cache_index = torch.full_like(cache_index, -1)
+    cache_index[active_beams] = torch.arange(
+        len(active_beams), device=cache_index.device
+    )
+    return tokens, scores, cache_index[parents]
+
+
+_scripted = {}
+_script_lock = threading.Lock()
+
+
+def _script(fn):
+    """Compile a beam search function once with TorchScript."""
+    with _script_lock:
+        if fn not in _scripted:
+            _scripted[fn] = torch.jit.script(fn)
+    return _scripted[fn]
+
 
 logger = logging.getLogger("casanovo")
 
@@ -342,35 +564,31 @@ class Spec2Pep(pl.LightningModule):
         try:
             # The main decoding loop.
             for step in range(0, self.max_peptide_len):
-                # Track all finished beams (either terminated or stop token
-                # predicted).
-                finished_beams, discarded_beams = self._finish_beams(
-                    tokens, step
-                )
-
-                # Cache peptide predictions from the finished beams (but not
-                # the discarded beams).
-                beams_to_cache = finished_beams & ~discarded_beams
-                self._cache_finished_beams(
+                # Cache the finished beams (but not the discarded beams),
+                # and stop decoding when all beams have been finished.
+                (
+                    finished_beams,
+                    active_beams,
+                    rows,
+                    all_finished,
+                    restart,
+                ) = _script(_begin_step)(
                     tokens,
                     scores,
                     step,
-                    beams_to_cache,
                     cache_tokens,
                     cache_scores,
+                    cache_index,
+                    self.stop_token,
+                    self.nterm_idx,
+                    self.tokenizer.reverse,
+                    self.min_peptide_len,
                 )
-
-                # Stop decoding when all current beams have been finished.
-                # Continue with beams that have not been finished and not
-                # discarded.
-                finished_beams |= discarded_beams
-                if torch.all(finished_beams):
+                if all_finished:
                     break
 
                 # Score the next token of the active beams.
-                active_beams = torch.nonzero(~finished_beams).squeeze(1)
-                rows = cache_index[active_beams]
-                if torch.any(rows < 0):
+                if restart:
                     spectra = active_beams // beam
                     next_scores, decoder_cache = self.decoder.start_decoding(
                         precursors[spectra],
@@ -383,20 +601,19 @@ class Spec2Pep(pl.LightningModule):
                     next_scores = self.decoder.decode_step(
                         tokens[active_beams, step], decoder_cache
                     )
-                scores[active_beams, step + 1, :] = next_scores.to(
-                    scores.dtype
-                )
 
-                # Find the top-k beams with the highest scores and continue
-                # decoding those.
-                tokens, scores, parents = self._get_topk_beams(
-                    tokens, scores, finished_beams, batch, step + 1
+                # Continue decoding the top-k beams with the highest scores.
+                tokens, scores, cache_index = _script(_end_step)(
+                    tokens,
+                    scores,
+                    next_scores,
+                    finished_beams,
+                    active_beams,
+                    cache_index,
+                    batch,
+                    beam,
+                    step,
                 )
-                cache_index = torch.full_like(cache_index, -1)
-                cache_index[active_beams] = torch.arange(
-                    len(active_beams), device=device
-                )
-                cache_index = cache_index[parents]
         finally:
             # Ensure temporary attributes are cleaned up in all cases to prevent memory leaks
             temp_attrs = ["_batch_size", "_beam_size"]
@@ -483,69 +700,14 @@ class Spec2Pep(pl.LightningModule):
             be discarded (e.g. because they were predicted to end but
             violate the minimum peptide length).
         """
-        # Get device from self for consistent placement
-        device = self.device
-        batch_size = tokens.shape[0]
-
-        # Use precomputed indices and ensure they're on the correct device
-        nterm_idx = self.nterm_idx
-
-        # Check the tokens at the current step
-        current_tokens = tokens[:, step]
-
-        # Initialize return tensors
-        finished_beams = torch.zeros(
-            batch_size, dtype=torch.bool, device=device
+        return _script(_finish_beams)(
+            tokens,
+            step,
+            self.stop_token,
+            self.nterm_idx,
+            self.tokenizer.reverse,
+            self.min_peptide_len,
         )
-        ends_stop_token = current_tokens == self.stop_token
-        finished_beams[ends_stop_token] = True
-
-        discarded_beams = torch.zeros(
-            batch_size, dtype=torch.bool, device=device
-        )
-        discarded_beams[current_tokens == 0] = True
-
-        # Discard beams with invalid modification combinations. At step 0 the
-        # single token is at the position where an N-terminal modification is
-        # allowed under either token order, so the check starts at step 1.
-        if step > 0:
-            final_pos = torch.full((batch_size,), step, device=device)
-            final_pos[ends_stop_token] = step - 1
-
-            # Vectorized check for multiple N-terminal modifications
-            token_is_nterm = torch.isin(tokens, nterm_idx)
-            num_modifications = token_is_nterm.sum(dim=1)
-            has_n_term = num_modifications > 0
-
-            # We only need to this check if there are any n-term mods
-            if torch.any(has_n_term).item():
-                # Catch multiple modifications, pretty straightforward
-                multiple_mods = num_modifications[has_n_term] > 1
-
-                # Vectorized check for internal N-terminal modifications.
-                # This will fail to catch internal modifications in some cases
-                # where there are multiple mods, but these are already discarded
-                # by the previous check.
-                # A reversed tokenizer emits the C-terminus first, so a valid
-                # N-terminal modification is the *last* token generated; an
-                # unreversed tokenizer emits it first.
-                n_terminal_pos = (
-                    final_pos[has_n_term] if self.tokenizer.reverse else 0
-                )
-                internal_mods = ~token_is_nterm[has_n_term, n_terminal_pos]
-
-                # Only discard beams we have actually checked
-                discarded_beams[has_n_term] |= multiple_mods | internal_mods
-
-        # Calculate peptide lengths, and adjust for stop tokens
-        peptide_lens = torch.full((batch_size,), step + 1, device=device)
-        peptide_lens[ends_stop_token] -= 1
-
-        # Discard beams that don't meet minimum peptide length
-        too_short = peptide_lens < self.min_peptide_len
-        discarded_beams[too_short & finished_beams] = True
-
-        return finished_beams, discarded_beams
 
     def _cache_finished_beams(
         self,
@@ -582,32 +744,8 @@ class Spec2Pep(pl.LightningModule):
             (n_spectra, n_beams, max_length, max_length)
             Tensor cache for raw token probabilities of finished beams.
         """
-        batch, beam, _, _ = cache_tokens.shape
-        vocab = scores.shape[-1]
-
-        # [B, S, step + 1] actual tokens up to the current step.
-        tokens_bsl = tokens.view(batch, beam, -1)[:, :, : step + 1]
-
-        # Softmax over the vocabulary and gather the probability of each
-        # selected token in one shot. Use the model's configured softmax so
-        # that the normalization axis stays in sync with future changes.
-        scores_view = scores[:, : step + 1, :].view(
-            batch, beam, step + 1, vocab
-        )
-        smx = self.softmax(scores_view.transpose(2, 3)).transpose(2, 3)
-        raw_scores = smx.gather(3, tokens_bsl.unsqueeze(-1)).squeeze(-1)
-
-        # Masked write: only update slots where beams_to_cache is True.
-        write_mask = beams_to_cache.view(batch, beam, 1)
-        cache_tokens[:, :, step, : step + 1] = torch.where(
-            write_mask,
-            tokens_bsl,
-            cache_tokens[:, :, step, : step + 1],
-        )
-        cache_scores[:, :, step, : step + 1] = torch.where(
-            write_mask,
-            raw_scores,
-            cache_scores[:, :, step, : step + 1],
+        _script(_cache_finished_beams)(
+            tokens, scores, step, beams_to_cache, cache_tokens, cache_scores
         )
 
     def _get_topk_beams(
@@ -651,77 +789,9 @@ class Spec2Pep(pl.LightningModule):
         parents : torch.Tensor of shape (n_spectra * n_beams)
             For each new beam, the index of the beam it continues.
         """
-        beam = self.n_beams  # S
-        vocab = self.vocab_size  # V
-        device = self.device  # Get device from input tensor
-
-        # Reshape to group by spectrum (B for "batch").
-        tokens = einops.rearrange(tokens, "(B S) L -> B L S", S=beam)
-        scores = einops.rearrange(scores, "(B S) L V -> B L V S", S=beam)
-
-        # Get the previous tokens and scores.
-        prev_tokens = einops.repeat(
-            tokens[:, :step, :], "B L S -> B L V S", V=vocab
+        return _script(_get_topk_beams)(
+            tokens, scores, finished_beams, batch, self.n_beams, step
         )
-        prev_scores = torch.gather(
-            scores[:, :step, :, :], dim=2, index=prev_tokens
-        )
-        prev_scores = einops.repeat(
-            prev_scores[:, :, 0, :], "B L S -> B L (V S)", V=vocab
-        )
-
-        # Get the scores for all possible beams at this step.
-        step_scores = torch.zeros(
-            batch, step + 1, beam * vocab, device=device
-        ).type_as(scores)
-        step_scores[:, :step, :] = prev_scores
-        step_scores[:, step, :] = einops.rearrange(
-            scores[:, step, :, :], "B V S -> B (V S)"
-        )
-
-        # Find all still active beams by masking out terminated beams.
-        active_mask = (
-            ~finished_beams.reshape(batch, beam).repeat(1, vocab)
-        ).float()
-        # Mask out the index '0', i.e. padding token, by default.
-        active_mask[:, :beam] = 1e-8
-        # Compute beam scores and select top-k candidates
-        # Use nanmean to properly handle NaN values in scores
-        mean_scores = torch.nanmean(step_scores, dim=1)
-
-        # Apply mask and get top-k indices
-        _, top_idx = torch.topk(mean_scores * active_mask, beam, dim=1)
-
-        # Vectorized index conversion without loops, fully on GPU.
-        v_idx = (top_idx // beam).to(torch.long)
-        s_idx = (top_idx % beam).to(torch.long)
-
-        # Create batch indices for gathering - flatten s_idx for indexing
-        s_idx_flat = einops.rearrange(s_idx, "B S -> (B S)")
-        b_idx = einops.repeat(
-            torch.arange(batch, device=device), "B -> (B S)", S=beam
-        )
-
-        # Record the top K decodings.
-        tokens_new = tokens.clone()
-        tokens_new[:, :step, :] = einops.rearrange(
-            prev_tokens[b_idx, :, 0, s_idx_flat], "(B S) L -> B L S", S=beam
-        )
-        tokens_new[:, step, :] = v_idx
-
-        scores_new = scores.clone()
-        scores_new[:, : step + 1, :, :] = einops.rearrange(
-            scores[b_idx, : step + 1, :, s_idx_flat],
-            "(B S) L V -> B L V S",
-            S=beam,
-        )
-
-        # Reshape for return
-        tokens_out = einops.rearrange(tokens_new, "B L S -> (B S) L")
-        scores_out = einops.rearrange(scores_new, "B L V S -> (B S) L V")
-
-        parents = b_idx * beam + s_idx_flat
-        return tokens_out, scores_out, parents
 
     def _get_top_peptide(
         self,
