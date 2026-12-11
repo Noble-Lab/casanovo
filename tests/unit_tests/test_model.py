@@ -1164,8 +1164,8 @@ def test_decode_step_matches_forward():
         assert "_position_encodings" not in decoder.__dict__
 
 
-def test_beam_search_decode_in_chunks(monkeypatch):
-    """Decoding in chunks gives the same peptides as one decoder call."""
+def test_beam_search_decode_without_cache(monkeypatch):
+    """Beam search without the decoder cache gives the same peptides."""
     torch.manual_seed(0)
     model = Spec2Pep(dim_model=16, n_head=2, n_layers=1, n_beams=2).eval()
     mzs = torch.sort(torch.rand(5, 12) * 1000, dim=1).values
@@ -1174,11 +1174,14 @@ def test_beam_search_decode_in_chunks(monkeypatch):
 
     with torch.no_grad():
         expected = model.beam_search_decode(mzs, intensities, precursors)
-        monkeypatch.setattr(model, "_decode_chunk_size", lambda mzs: 2)
-        chunked = model.beam_search_decode(mzs, intensities, precursors)
-    assert [[p[2] for p in s] for s in chunked] == [
+        monkeypatch.setattr(model, "_use_decoder_cache", lambda _: False)
+        uncached = model.beam_search_decode(mzs, intensities, precursors)
+    assert [[p[2] for p in s] for s in uncached] == [
         [p[2] for p in s] for s in expected
     ]
+    for s, t in zip(uncached, expected):
+        for p, q in zip(s, t):
+            assert p[0] == pytest.approx(q[0], abs=1e-5)
 
 
 def test_encode_in_chunks():

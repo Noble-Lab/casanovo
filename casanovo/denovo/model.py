@@ -23,9 +23,6 @@ from . import evaluate
 # On CPUs, encoding a few spectra at a time keeps the attention matrices
 # small, which avoids costly memory allocations.
 _CPU_ENCODER_CHUNK = 8
-# On GPUs, spectra are decoded in chunks to limit the memory of the cached
-# cross-attention keys and values.
-_GPU_DECODER_CACHE_BYTES = 2**30
 
 
 def _finish_beams(
@@ -495,18 +492,6 @@ class Spec2Pep(pl.LightningModule):
             score, the amino acid scores, and the predicted peptide
             sequence.
         """
-        chunk = self._decode_chunk_size(mzs)
-        if chunk < len(mzs):
-            return [
-                peptides
-                for i in range(0, len(mzs), chunk)
-                for peptides in self.beam_search_decode(
-                    mzs[i : i + chunk],
-                    intensities[i : i + chunk],
-                    precursors[i : i + chunk],
-                )
-            ]
-
         memories, mem_masks = self._encode(mzs, intensities)
 
         # Get device from self for consistent placement
@@ -546,9 +531,19 @@ class Spec2Pep(pl.LightningModule):
         )
 
         # Get the first prediction.
-        pred, decoder_cache = self.decoder.start_decoding(
-            precursors, memories, mem_masks
-        )
+        use_cache = self._use_decoder_cache(memories)
+        if use_cache:
+            pred, decoder_cache = self.decoder.start_decoding(
+                precursors, memories, mem_masks
+            )
+        else:
+            decoder_cache = None
+            pred = self.decoder(
+                tokens=torch.zeros(batch, 0, dtype=torch.int64, device=device),
+                memory=memories,
+                memory_key_padding_mask=mem_masks,
+                precursors=precursors,
+            )[:, 0]
         pred = pred.to(scores.dtype)
         tokens[:, 0, :] = torch.topk(pred, beam, dim=1)[1]
         scores[:, 0, :, :] = einops.repeat(pred, "B V -> B V S", S=beam)
@@ -590,7 +585,17 @@ class Spec2Pep(pl.LightningModule):
                     break
 
                 # Score the next token of the active beams.
-                if restart:
+                if not use_cache:
+                    spectra = active_beams // beam
+                    all_scores = self.decoder(
+                        tokens=tokens[active_beams, : step + 1],
+                        memory=memories[spectra],
+                        memory_key_padding_mask=mem_masks[spectra],
+                        precursors=precursors[spectra],
+                    ).to(scores.dtype)
+                    scores[active_beams, : step + 1, :] = all_scores[:, :-1]
+                    next_scores = all_scores[:, -1]
+                elif restart:
                     # Like a full forward pass, also rescore the decoded
                     # tokens, which fills in the scores of revived beams.
                     decoder_cache = None
@@ -637,35 +642,22 @@ class Spec2Pep(pl.LightningModule):
         # the precursor m/z tolerance if possible.
         return list(self._get_top_peptide(cache_tokens, cache_scores))
 
-    def _decode_chunk_size(self, mzs: torch.Tensor) -> int:
+    def _use_decoder_cache(self, memories: torch.Tensor) -> bool:
         """
-        The number of spectra to decode at the same time.
+        Whether beam search caches the attention keys and values.
 
         Parameters
         ----------
-        mzs : torch.Tensor of shape (n_spectra, n_peaks)
-            The m/z values of the peaks, zero-padded.
+        memories : torch.Tensor of shape (n_spectra, n_positions, d_model)
+            The encoded spectra.
 
         Returns
         -------
-        int
-            All spectra on CPUs. On GPUs, as many spectra as fit the
-            cached cross-attention keys and values into
-            ``_GPU_DECODER_CACHE_BYTES``.
+        bool
+            True on CPUs. On GPUs, the cache would need more memory than
+            running the full decoder at each step.
         """
-        if mzs.device.type == "cpu":
-            return len(mzs)
-        weights = self.decoder.final.weight
-        # Keys and values for every layer and every peak plus the global
-        # token of the encoder.
-        per_spectrum = (
-            2
-            * len(self.decoder.transformer_decoder.layers)
-            * (mzs.shape[1] + 1)
-            * weights.shape[1]
-            * weights.element_size()
-        )
-        return max(1, _GPU_DECODER_CACHE_BYTES // per_spectrum)
+        return memories.device.type == "cpu"
 
     def _encode(
         self, mzs: torch.Tensor, intensities: torch.Tensor

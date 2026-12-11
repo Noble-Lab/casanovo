@@ -79,7 +79,7 @@ Use the `--cpus` option of `casanovo sequence`, for example `--cpus 16`.
 Casanovo then predicts one batch per core at the same time, which is faster than one prediction with many threads.
 On CPUs, a `predict_batch_size` of 64 in the [config file](https://github.com/Noble-Lab/casanovo/blob/main/casanovo/config.yaml) is faster than the default.
 `--cpus` loads all spectra before the prediction starts, so memory use grows with the number of spectra; a smaller `predict_batch_size` does not change this.
-With `--cpus 1`, Casanovo loads the spectra batch by batch.
+With `--cpus 1`, Casanovo counts the peaks of all spectra first and then loads the spectra batch by batch.
 
 **I see "NotImplementedError: The operator 'aten::index.Tensor'..." when using a Mac with an Apple Silicon chip.**
 
