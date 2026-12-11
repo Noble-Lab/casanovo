@@ -23,6 +23,9 @@ from . import evaluate
 # On CPUs, encoding a few spectra at a time keeps the attention matrices
 # small, which avoids costly memory allocations.
 _CPU_ENCODER_CHUNK = 8
+# On GPUs, spectra are decoded in chunks to limit the memory of the cached
+# cross-attention keys and values.
+_GPU_DECODER_CACHE_BYTES = 2**30
 
 
 def _finish_beams(
@@ -492,6 +495,18 @@ class Spec2Pep(pl.LightningModule):
             score, the amino acid scores, and the predicted peptide
             sequence.
         """
+        chunk = self._decode_chunk_size(mzs)
+        if chunk < len(mzs):
+            return [
+                peptides
+                for i in range(0, len(mzs), chunk)
+                for peptides in self.beam_search_decode(
+                    mzs[i : i + chunk],
+                    intensities[i : i + chunk],
+                    precursors[i : i + chunk],
+                )
+            ]
+
         memories, mem_masks = self._encode(mzs, intensities)
 
         # Get device from self for consistent placement
@@ -576,13 +591,23 @@ class Spec2Pep(pl.LightningModule):
 
                 # Score the next token of the active beams.
                 if restart:
+                    # Like a full forward pass, also rescore the decoded
+                    # tokens, which fills in the scores of revived beams.
+                    decoder_cache = None
                     spectra = active_beams // beam
-                    next_scores, decoder_cache = self.decoder.start_decoding(
+                    replay, decoder_cache = self.decoder.start_decoding(
                         precursors[spectra],
                         memories[spectra],
                         mem_masks[spectra],
-                        tokens[active_beams, : step + 1],
                     )
+                    replay = [replay] + [
+                        self.decoder.decode_step(token, decoder_cache)
+                        for token in tokens[active_beams, : step + 1].T
+                    ]
+                    scores[active_beams, : step + 1, :] = torch.stack(
+                        replay[:-1], dim=1
+                    ).to(scores.dtype)
+                    next_scores = replay[-1]
                 else:
                     decoder_cache = decoder_cache.select(rows)
                     next_scores = self.decoder.decode_step(
@@ -611,6 +636,36 @@ class Spec2Pep(pl.LightningModule):
         # Return the peptide with the highest confidence score, within
         # the precursor m/z tolerance if possible.
         return list(self._get_top_peptide(cache_tokens, cache_scores))
+
+    def _decode_chunk_size(self, mzs: torch.Tensor) -> int:
+        """
+        The number of spectra to decode at the same time.
+
+        Parameters
+        ----------
+        mzs : torch.Tensor of shape (n_spectra, n_peaks)
+            The m/z values of the peaks, zero-padded.
+
+        Returns
+        -------
+        int
+            All spectra on CPUs. On GPUs, as many spectra as fit the
+            cached cross-attention keys and values into
+            ``_GPU_DECODER_CACHE_BYTES``.
+        """
+        if mzs.device.type == "cpu":
+            return len(mzs)
+        weights = self.decoder.final.weight
+        # Keys and values for every layer and every peak plus the global
+        # token of the encoder.
+        per_spectrum = (
+            2
+            * len(self.decoder.transformer_decoder.layers)
+            * (mzs.shape[1] + 1)
+            * weights.shape[1]
+            * weights.element_size()
+        )
+        return max(1, _GPU_DECODER_CACHE_BYTES // per_spectrum)
 
     def _encode(
         self, mzs: torch.Tensor, intensities: torch.Tensor
@@ -1222,23 +1277,28 @@ class Spec2Pep(pl.LightningModule):
 
             self.out_writer.psms.append(spec_match)
 
-    def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+    def zero_subnormal_weights(self) -> None:
         """
-        Set subnormal weights to zero before they are loaded.
+        Set subnormal weights to zero, except in embeddings.
 
         Subnormal floating-point numbers make matrix multiplications on
         CPUs much slower, and their effect on the model output is
-        negligible.
-
-        Parameters
-        ----------
-        checkpoint : Dict[str, Any]
-            The loaded checkpoint.
+        negligible. Embeddings are not multiplied, and a zeroed token
+        embedding would be masked as padding by the decoder.
         """
-        for weights in checkpoint["state_dict"].values():
-            if weights.is_floating_point():
-                tiny = torch.finfo(weights.dtype).tiny
-                weights[weights.abs() < tiny] = 0.0
+        embeddings = {
+            id(module.weight)
+            for module in self.modules()
+            if isinstance(module, torch.nn.Embedding)
+        }
+        with torch.no_grad():
+            for weights in self.parameters():
+                if (
+                    weights.is_floating_point()
+                    and id(weights) not in embeddings
+                ):
+                    tiny = torch.finfo(weights.dtype).tiny
+                    weights[weights.abs() < tiny] = 0.0
 
     def on_train_start(self):
         """Log optimizer settings."""

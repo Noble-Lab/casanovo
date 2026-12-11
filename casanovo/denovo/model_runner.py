@@ -752,6 +752,8 @@ class ModelRunner:
                 )
 
         self._validate_vocab_compatibility()
+        if not train:
+            self.model.zero_subnormal_weights()
 
     def initialize_data_module(
         self,

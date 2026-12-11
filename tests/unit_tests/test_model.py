@@ -1135,6 +1135,51 @@ def test_decode_step_matches_forward():
         )
         torch.testing.assert_close(scores, expected[:, -1])
 
+        # Padding tokens are not attended to, as in a full forward pass.
+        padded = tokens.clone()
+        padded[0, 0] = padded[2, 2] = 0
+        expected = decoder(
+            padded,
+            precursors,
+            memory=memory,
+            memory_key_padding_mask=mem_mask,
+        )
+        scores, cache = decoder.start_decoding(
+            precursors, memory, mem_mask, padded
+        )
+        torch.testing.assert_close(scores, expected[:, -1])
+        torch.testing.assert_close(
+            decoder.decode_step(new_token, cache.select(rows)),
+            decoder(
+                torch.cat([padded[rows], new_token[:, None]], dim=1),
+                precursors[rows],
+                memory=memory[rows],
+                memory_key_padding_mask=mem_mask[rows],
+            )[:, -1],
+        )
+
+        # Loading weights drops the cached positional encodings.
+        assert decoder._position_encodings
+        decoder.load_state_dict(decoder.state_dict())
+        assert "_position_encodings" not in decoder.__dict__
+
+
+def test_beam_search_decode_in_chunks(monkeypatch):
+    """Decoding in chunks gives the same peptides as one decoder call."""
+    torch.manual_seed(0)
+    model = Spec2Pep(dim_model=16, n_head=2, n_layers=1, n_beams=2).eval()
+    mzs = torch.sort(torch.rand(5, 12) * 1000, dim=1).values
+    intensities = torch.rand(5, 12)
+    precursors = torch.tensor([[1000.0, 2, 501.0]] * 5)
+
+    with torch.no_grad():
+        expected = model.beam_search_decode(mzs, intensities, precursors)
+        monkeypatch.setattr(model, "_decode_chunk_size", lambda mzs: 2)
+        chunked = model.beam_search_decode(mzs, intensities, precursors)
+    assert [[p[2] for p in s] for s in chunked] == [
+        [p[2] for p in s] for s in expected
+    ]
+
 
 def test_encode_in_chunks():
     """Encoding in chunks gives the same memory as one encoder call."""
@@ -1152,13 +1197,17 @@ def test_encode_in_chunks():
     torch.testing.assert_close(memories[~mem_masks], expected[~expected_mask])
 
 
-def test_on_load_checkpoint_zeroes_subnormals():
-    """Subnormal weights are set to zero when a checkpoint is loaded."""
+def test_zero_subnormal_weights():
+    """Subnormal weights, except in embeddings, are set to zero."""
     model = Spec2Pep(dim_model=8, n_head=1, n_layers=1)
     tiny = torch.finfo(torch.float32).tiny
-    weights = torch.tensor([tiny / 2, -tiny / 4, tiny, 0.5])
-    model.on_load_checkpoint({"state_dict": {"weights": weights}})
-    assert weights.tolist() == [0.0, 0.0, tiny, 0.5]
+    values = torch.tensor([tiny / 2, -tiny / 4, tiny, 0.5])
+    with torch.no_grad():
+        model.decoder.final.weight[0, :4] = values
+        model.decoder.token_encoder.weight[1, :4] = values
+    model.zero_subnormal_weights()
+    assert model.decoder.final.weight[0, :4].tolist() == [0.0, 0.0, tiny, 0.5]
+    assert torch.equal(model.decoder.token_encoder.weight[1, :4], values)
 
 
 def test_beam_search_decode_early_termination(tiny_config):
