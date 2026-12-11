@@ -163,10 +163,16 @@ class PeakCountBatchSampler(lance.sampler.Sampler):
         """
         if filter is not None:
             raise ValueError("PeakCountBatchSampler does not support filters")
-        # Count the peaks without keeping the m/z arrays in memory.
-        n_peaks = pc.list_value_length(
-            dataset.to_table(columns=["mz_array"]).column(0)
-        ).to_numpy()
+        # Count the peaks in batches, so that only the counts stay in memory.
+        n_peaks = np.concatenate(
+            [
+                pc.list_value_length(batch.column(0)).to_numpy()
+                for batch in dataset.to_batches(
+                    columns=["mz_array"], batch_size=65536
+                )
+            ]
+            or [np.zeros(0, dtype=np.int32)]
+        )
         order = np.argsort(-n_peaks, kind="stable")
         for start in range(0, len(order), batch_size):
             rows = order[start : start + batch_size]
