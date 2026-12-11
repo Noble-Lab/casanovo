@@ -480,8 +480,9 @@ class ModelRunner:
 
         def predict(batch):
             if not hasattr(thread_data, "model"):
-                # Beam search keeps state on the model. The copy shares the
-                # weights, but not this state.
+                # Beam search keeps state on the model, for example
+                # n_missing_predictions. The copy shares the weights, but not
+                # this state.
                 thread_data.model = copy.copy(self.model)
             return _predict_batch(thread_data.model, batch)
 
@@ -1141,10 +1142,4 @@ def _predict_batch(
     model.n_missing_predictions = 0
     with torch.inference_mode():
         psms = model.predict_step(batch)
-    # Parse the peptides here, so that the main thread does not parse them
-    # all. It skips empty peptides and raises parse errors itself.
-    for spec_match in psms:
-        if spec_match.sequence:
-            with contextlib.suppress(Exception):
-                spec_match.aa_sequence
     return psms, model.n_missing_predictions

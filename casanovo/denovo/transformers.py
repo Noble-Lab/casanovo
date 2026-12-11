@@ -53,7 +53,7 @@ class DecoderCache:
         DecoderCache
             The cache of the selected sequences.
         """
-        selected = _get_select_rows()(
+        selected = _script(_select_rows)(
             self.self_kv,
             self.cross_kv,
             self.memory_mask,
@@ -161,19 +161,11 @@ _script_lock = threading.Lock()
 
 
 def _script(fn):
-    """Compile a decoding function once with TorchScript."""
+    """Compile a function once with TorchScript."""
     with _script_lock:
         if fn not in _scripted:
             _scripted[fn] = torch.jit.script(fn)
     return _scripted[fn]
-
-
-def _get_decode_layers():
-    return _script(_decode_layers)
-
-
-def _get_select_rows():
-    return _script(_select_rows)
 
 
 class PeptideDecoder(AnalyteTransformerDecoder):
@@ -360,84 +352,43 @@ class PeptideDecoder(AnalyteTransformerDecoder):
         """Run one position through the post-norm layers in eval mode."""
         n_decoded = cache.self_kv[0][0].shape[2]
         position_encoding = self._position_encoding(n_decoded, embedding)
-        layers = self.transformer_decoder.layers
-        if all(
-            not layer.norm_first
-            and layer.activation is F.relu
-            and layer.norm1.eps == layer.norm2.eps == layer.norm3.eps == 1e-5
-            for layer in layers
-        ):
-            # One TorchScript call runs all layers without the GIL, so
-            # that beam search scales across threads.
-            weights = [
-                [
-                    layer.self_attn.in_proj_weight,
-                    layer.self_attn.in_proj_bias,
-                    layer.self_attn.out_proj.weight,
-                    layer.self_attn.out_proj.bias,
-                    layer.multihead_attn.in_proj_weight,
-                    layer.multihead_attn.in_proj_bias,
-                    layer.multihead_attn.out_proj.weight,
-                    layer.multihead_attn.out_proj.bias,
-                    layer.linear1.weight,
-                    layer.linear1.bias,
-                    layer.linear2.weight,
-                    layer.linear2.bias,
-                    layer.norm1.weight,
-                    layer.norm1.bias,
-                    layer.norm2.weight,
-                    layer.norm2.bias,
-                    layer.norm3.weight,
-                    layer.norm3.bias,
-                ]
-                for layer in layers
+        # One TorchScript call runs all layers without the GIL, so that beam
+        # search scales across threads.
+        weights = [
+            [
+                layer.self_attn.in_proj_weight,
+                layer.self_attn.in_proj_bias,
+                layer.self_attn.out_proj.weight,
+                layer.self_attn.out_proj.bias,
+                layer.multihead_attn.in_proj_weight,
+                layer.multihead_attn.in_proj_bias,
+                layer.multihead_attn.out_proj.weight,
+                layer.multihead_attn.out_proj.bias,
+                layer.linear1.weight,
+                layer.linear1.bias,
+                layer.linear2.weight,
+                layer.linear2.bias,
+                layer.norm1.weight,
+                layer.norm1.bias,
+                layer.norm2.weight,
+                layer.norm2.bias,
+                layer.norm3.weight,
+                layer.norm3.bias,
             ]
-            scores, cache.self_kv = _get_decode_layers()(
-                embedding,
-                position_encoding,
-                cache.self_kv,
-                cache.cross_kv,
-                cache.memory_mask,
-                cache.memory_rows,
-                weights,
-                [self.final.weight, self.final.bias],
-                self.nhead,
-            )
-            return scores
-        x = embedding[:, None, :] + position_encoding
-        for i, layer in enumerate(layers):
-            self_attn = layer.self_attn
-            q, k, v = F.linear(
-                x, self_attn.in_proj_weight, self_attn.in_proj_bias
-            ).chunk(3, dim=-1)
-            k_cache, v_cache = cache.self_kv[i]
-            k = torch.cat([k_cache, self._split_heads(k)], dim=2)
-            v = torch.cat([v_cache, self._split_heads(v)], dim=2)
-            cache.self_kv[i] = (k, v)
-            out = self._attend(self._split_heads(q), k, v, self_attn.out_proj)
-            x = layer.norm1(x + out)
-
-            cross_attn = layer.multihead_attn
-            w_q = cross_attn.in_proj_weight.chunk(3)[0]
-            b_q = cross_attn.in_proj_bias.chunk(3)[0]
-            q = self._split_heads(F.linear(x, w_q, b_q))
-            k, v = cache.cross_kv[i]
-            if cache.memory_rows is None:
-                out = self._attend(
-                    q, k, v, cross_attn.out_proj, cache.memory_mask
-                )
-            else:
-                q_all = q.new_zeros(len(k), *q.shape[1:])
-                q_all[cache.memory_rows] = q
-                out = F.scaled_dot_product_attention(
-                    q_all, k, v, attn_mask=cache.memory_mask
-                )[cache.memory_rows]
-                out = cross_attn.out_proj(out.transpose(1, 2).flatten(2))
-            x = layer.norm2(x + out)
-
-            out = layer.linear2(layer.activation(layer.linear1(x)))
-            x = layer.norm3(x + out)
-        return self.final(x[:, 0])
+            for layer in self.transformer_decoder.layers
+        ]
+        scores, cache.self_kv = _script(_decode_layers)(
+            embedding,
+            position_encoding,
+            cache.self_kv,
+            cache.cross_kv,
+            cache.memory_mask,
+            cache.memory_rows,
+            weights,
+            [self.final.weight, self.final.bias],
+            self.nhead,
+        )
+        return scores
 
     def _position_encoding(
         self, position: int, like: torch.Tensor
@@ -453,18 +404,6 @@ class PeptideDecoder(AnalyteTransformerDecoder):
                 return encoding
             cache[key] = encoding
         return cache[key]
-
-    @staticmethod
-    def _attend(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        out_proj: torch.nn.Linear,
-        mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Scaled dot-product attention over heads, then projection."""
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        return out_proj(out.transpose(1, 2).flatten(2))
 
     def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
         """(n, length, d_model) -> (n, n_head, length, d_head)."""

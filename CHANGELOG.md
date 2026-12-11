@@ -26,7 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Peptide modifications in the mzTab output are parsed once per distinct modification instead of once per peptide.
 - On CPUs, the encoder processes eight spectra at a time, and the decoder copies its attention keys and values less often. This makes sequencing of timsTOF data about 1.3 times faster.
 - Sequencing batches spectra with similar numbers of peaks, which reduces padding. This makes sequencing of timsTOF data about 2.7 times faster.
-- With `--cpus`, the decoder layers and the beam search steps run in TorchScript, and on Linux freed memory stays in the process during prediction. This makes sequencing of timsTOF data with `--cpus 28` about 1.5 times faster.
+- The decoder layers and the beam search steps run in TorchScript. With `--cpus` on Linux, freed memory stays in the process during prediction. This makes sequencing of timsTOF data with `--cpus 28` about 1.5 times faster.
 
 ### Fixed
 

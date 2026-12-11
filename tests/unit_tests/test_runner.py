@@ -213,19 +213,6 @@ def test_predict_in_threads(tmp_path, mgf_small, tiny_config):
     assert n_missing[2] == n_missing[1]
 
 
-def test_predict_batch_unparsable_peptides():
-    """Test that a prediction thread returns peptides it cannot parse."""
-    peptides = ["", "[Acetyl]-", "PEPTIDEK"]
-    model = unittest.mock.MagicMock()
-    model.predict_step.return_value = [
-        PepSpecMatch(peptide, ("file", str(i)), 0.5, 2, np.nan, 500.0, [])
-        for i, peptide in enumerate(peptides)
-    ]
-    psms, _ = model_runner._predict_batch(model, {})
-    assert [p.sequence for p in psms] == peptides
-    assert psms[2].aa_sequence == "PEPTIDEK"
-
-
 def test_save_and_load_weights_deprecated(tmp_path, mgf_small, tiny_config):
     """Test saving and loading weights with deprecated config options."""
     config = Config(tiny_config)

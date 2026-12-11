@@ -4,7 +4,6 @@ import collections
 import inspect
 import itertools
 import logging
-import threading
 import warnings
 from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple, Union
 
@@ -18,7 +17,7 @@ from depthcharge.tokenizers import PeptideTokenizer
 from .. import config
 from ..data import ms_io, psm
 from ..data.db_utils import PROTON
-from ..denovo.transformers import PeptideDecoder, SpectrumEncoder
+from ..denovo.transformers import PeptideDecoder, SpectrumEncoder, _script
 from . import evaluate
 
 # On CPUs, encoding a few spectra at a time keeps the attention matrices
@@ -232,18 +231,6 @@ def _end_step(
         len(active_beams), device=cache_index.device
     )
     return tokens, scores, cache_index[parents]
-
-
-_scripted = {}
-_script_lock = threading.Lock()
-
-
-def _script(fn):
-    """Compile a beam search function once with TorchScript."""
-    with _script_lock:
-        if fn not in _scripted:
-            _scripted[fn] = torch.jit.script(fn)
-    return _scripted[fn]
 
 
 logger = logging.getLogger("casanovo")
@@ -649,26 +636,12 @@ class Spec2Pep(pl.LightningModule):
         if mzs.device.type != "cpu" or len(mzs) <= chunk:
             return self.encoder(mzs, intensities)
 
-        encoded = [
-            self.encoder(mzs[i : i + chunk], intensities[i : i + chunk])
-            for i in range(0, len(mzs), chunk)
-        ]
-        length = max(memory.shape[1] for memory, _ in encoded)
-        memories, mem_masks = [], []
-        for memory, mask in encoded:
-            n_pad = length - memory.shape[1]
-            memories.append(
-                torch.cat(
-                    [
-                        memory,
-                        memory.new_zeros(len(memory), n_pad, memory.shape[2]),
-                    ],
-                    dim=1,
-                )
+        memories, mem_masks = zip(
+            *(
+                self.encoder(mzs[i : i + chunk], intensities[i : i + chunk])
+                for i in range(0, len(mzs), chunk)
             )
-            mem_masks.append(
-                torch.cat([mask, mask.new_ones(len(mask), n_pad)], dim=1)
-            )
+        )
         return torch.cat(memories), torch.cat(mem_masks)
 
     def _finish_beams(
