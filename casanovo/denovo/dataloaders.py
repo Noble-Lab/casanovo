@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import pathlib
+from collections import Counter
 from typing import Optional, Sequence, Iterator
 
 from brainpy import isotopic_variants
@@ -282,6 +283,25 @@ class DeNovoDataModule(pl.LightningDataModule):
         self.test_dataset = None
         self.protein_database = None
 
+    def _skip(
+        self,
+        reason,
+        seq=None,
+        charge=None,
+        mz=None,
+        rt=None,
+        detail=None,
+        *,
+        path,
+        mode,
+        reasons,
+        skipped_rows,
+    ):
+        reasons[reason] += 1
+        skipped_rows.append(
+            (os.path.basename(path), mode, seq, charge, mz, rt, reason, detail)
+        )
+
     def _convert_rt(self, scan_time):
         """Converts the format of the existing RT to be seconds"""
         rt = scan_time["scan start time"]
@@ -522,6 +542,33 @@ class DeNovoDataModule(pl.LightningDataModule):
             return None
         return center, lower, upper
 
+    def _write_skips(self, path, mode, reasons, skipped_rows):
+        if not skipped_rows:
+            return
+
+        if self.lance_dir is not None:
+            out_dir = pathlib.Path(self.lance_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out = out_dir / f"skipped_{mode}.tsv"
+            new = not out.exists()
+            with open(out, "a") as fh:
+                if new:
+                    fh.write(
+                        "file\tmode\tseq\tcharge\tprecursor_mz\trt\treason\tdetail\n"
+                    )
+                for r in skipped_rows:
+                    fh.write(
+                        "\t".join("" if x is None else str(x) for x in r)
+                        + "\n"
+                    )
+
+        logger.warning(
+            "%s: skipped %d (%s)",
+            os.path.basename(path),
+            sum(reasons.values()),
+            ", ".join(f"{k}={v}" for k, v in reasons.most_common()),
+        )
+
     def _dia_to_dataframe(
         self, path, annotated, mode
     ) -> Iterator[pa.RecordBatch]:
@@ -542,52 +589,48 @@ class DeNovoDataModule(pl.LightningDataModule):
             An iterator of dataframes with the centered spectra.
         """
         overall_records = []
+        reasons = Counter()
+        skipped_rows = []
 
         if annotated:
-            if mode == "train" and self.train_annotation_data_frame is None:
-                raise ValueError(
-                    "annotation_path is required when annotated=True and training"
-                )
-            elif (
-                "valid" in mode
-                and self.validation_annotation_data_frame is None
-            ):
-                raise ValueError(
-                    "annotation_path is required when annotated=True and validation"
-                )
-            elif (
-                "tracking" in mode
-                and self.tracking_annotation_data_frame is None
-            ):
-                raise ValueError(
-                    "annotation_path is required when annotated=True and tracking"
-                )
-
-            if not (mode == "train" or mode.startswith(("valid", "tracking"))):
+            if mode == "train":
+                if self.train_annotation_data_frame is None:
+                    raise ValueError(
+                        "annotation_path is required when annotated=True and training"
+                    )
+                c = self._train_annotation_centers
+                index = self._train_annotation_index
+            elif "valid" in mode:
+                if self.validation_annotation_data_frame is None:
+                    raise ValueError(
+                        "annotation_path is required when annotated=True and validation"
+                    )
+                c = self._validation_annotation_centers
+                index = self._validation_annotation_index
+            elif "tracking" in mode:
+                if self.tracking_annotation_data_frame is None:
+                    raise ValueError(
+                        "annotation_path is required when annotated=True and tracking"
+                    )
+                c = self._tracking_annotation_centers
+                index = self._tracking_annotation_index
+            else:
                 raise ValueError(
                     "Cascadia currently does not support evaluation mode for "
                     "de novo sequencing."
                 )
 
-        skipped = 0
-
-        if annotated:
-            if mode == "train":
-                c = self._train_annotation_centers
-                index = self._train_annotation_index
-            elif "valid" in mode:
-                c = self._validation_annotation_centers
-                index = self._validation_annotation_index
+            real_path = os.path.realpath(path)
+            if real_path in c:
+                centers, file_key = c[real_path], real_path
             else:
-                c = self._tracking_annotation_centers
-                index = self._tracking_annotation_index
-
-            centers = c.get(os.path.realpath(path)) or c.get(
-                os.path.basename(path), []
-            )
+                centers, file_key = c.get(
+                    os.path.basename(path), []
+                ), os.path.basename(path)
 
             if not centers:
                 logger.warning("No annotations for file %s, skipping", path)
+
             f_to_mzrt_to_pep = self._bin_centers(centers)
             cycle_time = self._get_cycle_time(path)
         else:
@@ -601,12 +644,49 @@ class DeNovoDataModule(pl.LightningDataModule):
             (self.scan_width + 1) * cycle_time,
         )
 
+        if annotated:
+            matched = {(mz, rt) for (mz, rt, _c) in prec_to_spec}
+            for mz, rt, _ in centers:
+                if (mz, rt) not in matched:
+                    for seq, charge in index.get((file_key, mz, rt), []):
+                        self._skip(
+                            "no_scan_match",
+                            seq,
+                            charge,
+                            mz,
+                            rt,
+                            path=path,
+                            mode=mode,
+                            reasons=reasons,
+                            skipped_rows=skipped_rows,
+                        )
+
         for key, value in prec_to_spec.items():
             prec, rt, _ = key
 
-            if "ms1_scans" not in value or "scans" not in value:
-                skipped += 1
+            if "ms1_scans" not in value:
+                self._skip(
+                    "no_ms1",
+                    path=path,
+                    mode=mode,
+                    mz=prec,
+                    rt=rt,
+                    reasons=reasons,
+                    skipped_rows=skipped_rows,
+                )
                 continue
+            if "scans" not in value:
+                self._skip(
+                    "no_ms2",
+                    path=path,
+                    mode=mode,
+                    mz=prec,
+                    rt=rt,
+                    reasons=reasons,
+                    skipped_rows=skipped_rows,
+                )
+                continue
+
             scan_index = value.get("scan_index")
 
             scans = np.array(value["scans"], dtype=object)
@@ -669,7 +749,17 @@ class DeNovoDataModule(pl.LightningDataModule):
                         or charge < 1
                         or charge > self.max_charge
                     ):
-                        skipped += 1
+                        self._skip(
+                            "bad_charge",
+                            seq,
+                            charge,
+                            prec,
+                            rt,
+                            path=path,
+                            mode=mode,
+                            reasons=reasons,
+                            skipped_rows=skipped_rows,
+                        )
                         continue
 
                     record = dict(base_record)
@@ -681,12 +771,33 @@ class DeNovoDataModule(pl.LightningDataModule):
                         record, self.cascadia_preprocessing_fn
                     )
                     if record is None:
-                        skipped += 1
+                        self._skip(
+                            "preprocessing",
+                            seq,
+                            charge,
+                            prec,
+                            rt,
+                            path=path,
+                            mode=mode,
+                            reasons=reasons,
+                            skipped_rows=skipped_rows,
+                        )
                         continue
 
                     coverage, frag_labels = self._annotate_fragments(record)
                     if coverage < self.min_fragment_coverage:
-                        skipped += 1
+                        self._skip(
+                            "coverage",
+                            seq,
+                            charge,
+                            prec,
+                            rt,
+                            detail=round(coverage, 3),
+                            path=path,
+                            mode=mode,
+                            reasons=reasons,
+                            skipped_rows=skipped_rows,
+                        )
                         continue
 
                     record["frag_labels"] = frag_labels
@@ -706,14 +817,15 @@ class DeNovoDataModule(pl.LightningDataModule):
 
                     overall_records.append(record)
 
-        if skipped > 0:
+        if len(skipped_rows) > 0:
             logger.warning(
                 "%d spectra were skipped due to missing MS1 or MS2 scans, low fragment coverage, or "
                 "missing peptide annotations if annotated files for file %s",
-                skipped,
+                len(skipped_rows),
                 path,
             )
 
+        self._write_skips(path, mode, reasons, skipped_rows)
         return plr.DataFrame(overall_records)
 
     def _peptide_composition(self, seq):
@@ -784,8 +896,9 @@ class DeNovoDataModule(pl.LightningDataModule):
 
     def _dda_to_dataframe(self, path, mode):
         overall_records = []
-        skipped = 0
         skipped_isotopes = 0
+        reasons = Counter()
+        skipped_rows = []
 
         if mode == "train":
             index = self._train_annotation_index
@@ -850,7 +963,15 @@ class DeNovoDataModule(pl.LightningDataModule):
                     )
 
                 if not annotations:
-                    skipped += 1
+                    self._skip(
+                        "annotate_miss",
+                        path=path,
+                        mode=mode,
+                        mz=prec,
+                        rt=rt,
+                        reasons=reasons,
+                        skipped_rows=skipped_rows,
+                    )
                     continue
 
                 for seq, charge in annotations:
@@ -871,6 +992,17 @@ class DeNovoDataModule(pl.LightningDataModule):
                         record, self.cascadia_preprocessing_fn
                     )
                     if record is None:
+                        self._skip(
+                            "preprocessing",
+                            seq,
+                            charge,
+                            prec,
+                            rt,
+                            path=path,
+                            mode=mode,
+                            reasons=reasons,
+                            skipped_rows=skipped_rows,
+                        )
                         continue
 
                     # Only add isotope peaks when a sequence is available
@@ -911,11 +1043,11 @@ class DeNovoDataModule(pl.LightningDataModule):
 
                     overall_records.append(record)
 
-        if skipped > 0:
+        if len(skipped_rows) > 0:
             logger.warning(
-                "%d spectra were skipped due to missing annotations "
+                "%d spectra were skipped due to missing annotations or charge "
                 "for file %s",
-                skipped,
+                len(skipped_rows),
                 path,
             )
 
@@ -927,6 +1059,7 @@ class DeNovoDataModule(pl.LightningDataModule):
                 path,
             )
 
+        self._write_skips(path, mode, reasons, skipped_rows)
         return plr.DataFrame(overall_records)
 
     def _compute_dataframes(self, paths, mode, annotated=False):
