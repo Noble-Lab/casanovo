@@ -343,24 +343,20 @@ class DeNovoDataModule(pl.LightningDataModule):
             # DataLoader and its loss can be logged separately.
             self.valid_datasets = []
             for i, path in enumerate(self.valid_paths):
-                self.valid_datasets.append(
-                    self._make_dataset(
-                        [path],
-                        annotated=True,
-                        mode=f"valid_{i}",
-                        shuffle=False,
-                    )
+                ds = self._make_dataset(
+                    [path], annotated=True, mode=f"valid_{i}", shuffle=False
                 )
+                if ds is not None:
+                    self.valid_datasets.append(ds)
+
             self.tracking_datasets = []
             for i, path in enumerate(self.tracking_paths):
-                self.tracking_datasets.append(
-                    self._make_dataset(
-                        [path],
-                        annotated=True,
-                        mode=f"tracking_{i}",
-                        shuffle=False,
-                    )
+                ds = self._make_dataset(
+                    [path], annotated=True, mode=f"tracking_{i}", shuffle=False
                 )
+                if ds is not None:
+                    self.tracking_datasets.append(ds)
+
             self.n_main_loaders = len(self.valid_datasets)
             self.val_stems = _unique_stems(
                 [*self.valid_paths, *self.tracking_paths]
@@ -476,14 +472,30 @@ class DeNovoDataModule(pl.LightningDataModule):
             dataset = Dataset.from_lance(paths[0], **params)
         else:
             if not self.casanovo:
-                paths = self._compute_dataframes(paths, mode, annotated)
+                valid_paths = self._compute_dataframes(paths, mode, annotated)
+                if valid_paths.is_empty():
+                    if mode == "test":
+                        raise StopIteration
 
-            dataset = Dataset(
-                spectra=paths,
-                path=lance_path,
-                parse_kwargs=parse_params,
-                **params,  # pad_fields now travels with the rest
-            )
+                    logger.warning("No usable spectra for %s, skipping", paths)
+                    return None
+
+            else:
+                valid_paths = paths
+
+            try:
+                dataset = Dataset(
+                    spectra=valid_paths,
+                    path=lance_path,
+                    parse_kwargs=parse_params,
+                    **params,
+                )
+            except StopIteration:
+                if mode == "test":
+                    raise
+
+                logger.warning(f"Skipping empty dataset for {valid_paths}")
+                return None
 
         if shuffle:
             buffer_batches = max(
@@ -541,33 +553,6 @@ class DeNovoDataModule(pl.LightningDataModule):
         if center is None or lower is None or upper is None:
             return None
         return center, lower, upper
-
-    def _write_skips(self, path, mode, reasons, skipped_rows):
-        if not skipped_rows:
-            return
-
-        if self.lance_dir is not None:
-            out_dir = pathlib.Path(self.lance_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out = out_dir / f"skipped_{mode}.tsv"
-            new = not out.exists()
-            with open(out, "a") as fh:
-                if new:
-                    fh.write(
-                        "file\tmode\tseq\tcharge\tprecursor_mz\trt\treason\tdetail\n"
-                    )
-                for r in skipped_rows:
-                    fh.write(
-                        "\t".join("" if x is None else str(x) for x in r)
-                        + "\n"
-                    )
-
-        logger.warning(
-            "%s: skipped %d (%s)",
-            os.path.basename(path),
-            sum(reasons.values()),
-            ", ".join(f"{k}={v}" for k, v in reasons.most_common()),
-        )
 
     def _dia_to_dataframe(
         self, path, annotated, mode
@@ -630,6 +615,7 @@ class DeNovoDataModule(pl.LightningDataModule):
 
             if not centers:
                 logger.warning("No annotations for file %s, skipping", path)
+                return plr.DataFrame()
 
             f_to_mzrt_to_pep = self._bin_centers(centers)
             cycle_time = self._get_cycle_time(path)
@@ -825,7 +811,6 @@ class DeNovoDataModule(pl.LightningDataModule):
                 path,
             )
 
-        self._write_skips(path, mode, reasons, skipped_rows)
         return plr.DataFrame(overall_records)
 
     def _peptide_composition(self, seq):
@@ -1059,7 +1044,6 @@ class DeNovoDataModule(pl.LightningDataModule):
                 path,
             )
 
-        self._write_skips(path, mode, reasons, skipped_rows)
         return plr.DataFrame(overall_records)
 
     def _compute_dataframes(self, paths, mode, annotated=False):
@@ -1087,6 +1071,10 @@ class DeNovoDataModule(pl.LightningDataModule):
                     path=path,
                     mode=mode,
                 )
+
+                if df.is_empty():
+                    logger.warning("No usable spectra from %s, skipping", path)
+                    continue
 
             results.append(df)
 
