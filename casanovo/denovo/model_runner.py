@@ -614,11 +614,12 @@ class ModelRunner:
         else:
             model_clss = AugmentedSpec2Pep
 
-        phase = (
-            {"pretrain": self.pretrain}
-            if model_clss is AugmentedSpec2Pep
-            else {}
-        )
+        phase = {}
+        if model_clss is AugmentedSpec2Pep:
+            phase["pretrain"] = self.pretrain
+            if train:
+                phase["frag_weight"] = self.config.frag_weight
+                phase["frag_class_weights"] = self.config.frag_class_weights
 
         try:
             self.model = model_clss.load_from_checkpoint(
@@ -670,6 +671,18 @@ class ModelRunner:
                     "Weights file incompatible with the current version of "
                     "Casanovo."
                 )
+
+        if train and model_clss is AugmentedSpec2Pep:
+            ref = self.model.frag_class_weights_tensor
+            w = torch.tensor(
+                [1.0, float(self.config.frag_class_weights)],
+                dtype=ref.dtype,
+                device=ref.device,
+            )
+            with torch.no_grad():
+                self.model.frag_class_weights_tensor.copy_(w)
+                self.model.fragCELoss.weight.copy_(w)
+            self.model.frag_weight = self.config.frag_weight
 
         self._validate_vocab_compatibility()
 

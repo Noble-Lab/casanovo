@@ -753,9 +753,13 @@ class DeNovoDataModule(pl.LightningDataModule):
                     record["precursor_charge"] = charge
                     record["scan_id"] = f"scan={scan_index}"
 
-                    record = self._apply_preprocessing(
-                        record, self.cascadia_preprocessing_fn
-                    )
+                    if np.linalg.norm(record["intensity_array"]) == 0:
+                        record = None
+                    else:
+                        record = self._apply_preprocessing(
+                            record, self.cascadia_preprocessing_fn
+                        )
+
                     if record is None:
                         self._skip(
                             "preprocessing",
