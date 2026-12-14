@@ -107,6 +107,8 @@ def test_train_and_run_cascadia(
             str(mzml_small_ms1),
             "--validation_peak_path",
             str(mzml_small_ms1),
+            "--validation_peak_path",
+            str(mzml_small_ms1),
             "--config",
             tiny_config,
             "--output_dir",

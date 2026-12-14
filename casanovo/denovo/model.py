@@ -1589,34 +1589,20 @@ class AugmentedSpec2Pep(Spec2Pep):
                 )
 
         if is_main:
-            self.log(
-                "valid_CELoss",
-                celoss.detach(),
-                **log_kwargs,
-            )
-
+            n = batch_size
+            self._val_n += n
+            self._val_sums["valid_CELoss"] += celoss.detach().item() * n
+            self._val_sums["valid_loss"] += loss.detach().item() * n
             if not self.pretrain:
-                self.log(
-                    "valid_FragLoss",
-                    frag_loss.detach(),
-                    **log_kwargs,
+                self._val_sums["valid_FragLoss"] += (
+                    frag_loss.detach().item() * n
                 )
-
-            self.log(
-                "valid_loss",
-                loss.detach(),
-                **log_kwargs,
-            )
-
-            if not self.pretrain:
-                self.log(
-                    "valid_FragAcc",
+                acc = (
                     (torch.argmax(pred_frag, dim=1) == frag_labels)
                     .float()
                     .mean()
-                    .detach(),
-                    **log_kwargs,
                 )
+                self._val_sums["valid_FragAcc"] += acc.detach().item() * n
 
         if not self.calculate_precision or not is_main:
             return loss
@@ -1699,21 +1685,37 @@ class AugmentedSpec2Pep(Spec2Pep):
         self._history.append(metrics)
         self._log_history()
 
+    def on_validation_epoch_start(self) -> None:
+        self._val_sums = collections.defaultdict(float)
+        self._val_n = 0
+
     def on_validation_epoch_end(self) -> None:
         """
         Log the validation metrics at the end of each epoch.
         """
         callback_metrics = self.trainer.callback_metrics
+        agg = (
+            {k: s / self._val_n for k, s in self._val_sums.items()}
+            if self._val_n
+            else {}
+        )
+        for k, v in agg.items():
+            self.log(k, v, prog_bar=True, sync_dist=True)
 
         metrics = {
             "step": self.trainer.global_step,
             "valid": np.nan,
             "valid_peptide": np.nan,
         }
-
         if not self.pretrain:
             metrics["valid_frag"] = np.nan
             metrics["valid_frag_acc"] = np.nan
+
+        metrics["valid_peptide"] = agg.get("valid_CELoss", np.nan)
+        metrics["valid"] = agg.get("valid_loss", np.nan)
+        if not self.pretrain:
+            metrics["valid_frag"] = agg.get("valid_FragLoss", np.nan)
+            metrics["valid_frag_acc"] = agg.get("valid_FragAcc", np.nan)
 
         if "valid_CELoss" in callback_metrics:
             metrics["valid_peptide"] = (
