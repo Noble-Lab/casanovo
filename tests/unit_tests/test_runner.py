@@ -137,6 +137,7 @@ def test_save_and_load_weights(tmp_path, mgf_small, tiny_config):
     # Try changing model arch:
     other_config = Config(tiny_config)
     other_config.n_layers = 50  # lol
+    other_config.max_charge = config.max_charge + 1
     other_config.n_beams = 12
     other_config.cosine_schedule_period_iters = 2
     with torch.device("meta"):
@@ -151,6 +152,17 @@ def test_save_and_load_weights(tmp_path, mgf_small, tiny_config):
     assert runner.model.n_beams == 12  # Match the config
     assert runner.model.cosine_schedule_period_iters == 2  # Match the config
     assert next(runner.model.parameters()).device == torch.device("meta")
+
+    with runner:
+        runner.initialize_trainer(train=False)
+        runner.initialize_data_module(test_paths=[mgf_small])
+        assert runner.loaders.valid_charge.tolist() == list(
+            range(1, config.max_charge + 1)
+        )
+        other_config.max_charge = 1
+        runner.initialize_data_module(test_paths=[mgf_small])
+        assert runner.loaders.valid_charge.tolist() == [1]
+    other_config.max_charge = config.max_charge + 1
 
     # If the Trainer correctly moves the weights to the accelerator,
     # then it should fail if the weights are on the "meta" device.
@@ -443,9 +455,13 @@ def test_predict_no_valid_spectra(
 
     config = Config(tiny_config)
     with ModelRunner(config, output_dir=tmp_path) as runner:
-        # The error is raised before the model is used.
+        # The loader reads the model's charge limit before the error.
         runner.initialize_model = lambda train: setattr(
-            runner, "model", unittest.mock.MagicMock()
+            runner,
+            "model",
+            unittest.mock.MagicMock(
+                hparams=unittest.mock.Mock(max_charge=config.max_charge)
+            ),
         )
         with pytest.warns(UserWarning, match="Skipped"):
             with pytest.raises(
@@ -472,9 +488,13 @@ def test_predict_dataloader_error(
     evaluating, and are re-raised otherwise."""
     config = Config(tiny_config)
     with ModelRunner(config, output_dir=tmp_path) as runner:
-        # The error is raised before the model is used.
+        # The loader reads the model's charge limit before the error.
         runner.initialize_model = lambda train: setattr(
-            runner, "model", unittest.mock.MagicMock()
+            runner,
+            "model",
+            unittest.mock.MagicMock(
+                hparams=unittest.mock.Mock(max_charge=config.max_charge)
+            ),
         )
         with unittest.mock.patch(
             "casanovo.denovo.dataloaders.DeNovoDataModule.setup",
