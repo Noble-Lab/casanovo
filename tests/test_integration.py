@@ -121,7 +121,6 @@ def test_train_and_run_cascadia(
             str(tsv_small_ms1),
             "--model",
             str(pretrain_model),
-            "--load_all_states",
         ]
 
         result = run(finetune_args)

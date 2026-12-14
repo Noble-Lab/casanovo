@@ -132,6 +132,8 @@ class AugmentedPeakEncoder(torch.nn.Module):
     def __init__(
         self,
         d_model: int = 128,
+        min_intensity_wavelength: float = 1,
+        max_intensity_wavelength: float = 1e-6,
         min_rt_wavelength: float = 1e-6,
         max_rt_wavelength: float = 2.0,
     ) -> None:
@@ -139,16 +141,22 @@ class AugmentedPeakEncoder(torch.nn.Module):
         super().__init__()
         self.d_model = d_model
 
-        self.mz_time_encoder = PeakEncoder(
+        self.peak_encoder = PeakEncoder(
             d_model,
-            min_intensity_wavelength=min_rt_wavelength,
-            max_intensity_wavelength=2 * max_rt_wavelength,
+            min_intensity_wavelength=min_intensity_wavelength,
+            max_intensity_wavelength=max_intensity_wavelength,
         )
 
-        self.level_intensity_encoder = torch.nn.Linear(2, d_model, bias=False)
+        self.rt_encoder = FloatEncoder(
+            d_model,
+            min_wavelength=min_rt_wavelength,
+            max_wavelength=2 * max_rt_wavelength,
+        )
+
+        self.level_encoder = torch.nn.Embedding(3, d_model)
 
         self.combiner = torch.nn.Linear(
-            2 * d_model,
+            3 * d_model,
             d_model,
             bias=False,
         )
@@ -156,17 +164,13 @@ class AugmentedPeakEncoder(torch.nn.Module):
     def forward(self, X: torch.Tensor) -> torch.Tensor:
         mz = X[:, :, 0]
         intensity = X[:, :, 1]
-        time = X[:, :, 2]
-        level = X[:, :, 3]
+        rt = X[:, :, 2]
+        level = X[:, :, 3].int()
 
-        mz_time = self.mz_time_encoder(torch.stack([mz, time], dim=-1))
-
-        level_intensity = self.level_intensity_encoder(
-            torch.stack([level, intensity], dim=-1)
-        )
+        mz_intensity = self.peak_encoder(torch.stack([mz, intensity], dim=-1))
 
         encoded = torch.cat(
-            [mz_time, level_intensity],
+            [mz_intensity, self.rt_encoder(rt), self.level_encoder(level)],
             dim=-1,
         )
 
@@ -258,7 +262,7 @@ class AugmentedSpectrumEncoder(SpectrumEncoder):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         spectra = torch.stack(
             [mz_array, intensity_array, scan_window_array, ms_array], dim=2
-        )  # need this otherwise wont get passed at all then kersplunk
+        )
 
         # Create the padding mask:
         src_key_padding_mask = spectra.sum(dim=2) == 0

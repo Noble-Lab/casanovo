@@ -1276,6 +1276,8 @@ class AugmentedSpec2Pep(Spec2Pep):
         in the auxiliary classification task
     frag_weight: int | float
         How much to weight the auxiliary task in computing the loss
+    pretrain: bool
+        To indicate whether we are pretraining
     **kwargs : Dict
         Additional keyword arguments passed to the Adam optimizer.
     """
@@ -1407,7 +1409,6 @@ class AugmentedSpec2Pep(Spec2Pep):
             precursors=precursors,
         )
 
-        # predicted fragment labels and true fragment labels
         if self.pretrain:
             return scores, tokens, None, None
 
@@ -1481,12 +1482,13 @@ class AugmentedSpec2Pep(Spec2Pep):
             )
 
         if not self.pretrain:
+            pred_cls = torch.argmax(pred_frag, dim=1)
+            tp = ((pred_cls == 1) & (frag_labels == 1)).sum().float()
+            pred_pos = (pred_cls == 1).sum()
             self.log(
-                "train_FragAcc",
-                (torch.argmax(pred_frag, dim=1) == frag_labels)
-                .float()
-                .mean()
-                .detach(),
+                "train_FragPrecision",
+                tp / pred_pos.clamp(min=1),
+                batch_size=pred_pos.item(),
                 on_step=False,
                 on_epoch=True,
                 sync_dist=True,
@@ -1597,12 +1599,12 @@ class AugmentedSpec2Pep(Spec2Pep):
                 self._val_sums["valid_FragLoss"] += (
                     frag_loss.detach().item() * n
                 )
-                acc = (
-                    (torch.argmax(pred_frag, dim=1) == frag_labels)
-                    .float()
-                    .mean()
+
+                pred_cls = torch.argmax(pred_frag, dim=1)
+                self._val_sums["frag_tp"] += (
+                    ((pred_cls == 1) & (frag_labels == 1)).sum().item()
                 )
-                self._val_sums["valid_FragAcc"] += acc.detach().item() * n
+                self._val_sums["frag_pred_pos"] += (pred_cls == 1).sum().item()
 
         if not self.calculate_precision or not is_main:
             return loss
@@ -1661,6 +1663,11 @@ class AugmentedSpec2Pep(Spec2Pep):
         if not self.pretrain:
             metrics["train_frag"] = np.nan
             metrics["train_frag_acc"] = np.nan
+            if not self.pretrain:
+                if "train_FragPrecision" in callback_metrics:
+                    metrics["train_frag_precision"] = (
+                        callback_metrics["train_FragPrecision"].detach().item()
+                    )
 
         if "train_CELoss" in callback_metrics:
             metrics["train_peptide"] = (
@@ -1699,43 +1706,25 @@ class AugmentedSpec2Pep(Spec2Pep):
             if self._val_n
             else {}
         )
+
+        if "frag_pred_pos" in agg:
+            agg["valid_FragPrecision"] = agg.pop("frag_tp") / max(
+                agg.pop("frag_pred_pos"), 1e-12
+            )
+
         for k, v in agg.items():
             self.log(k, v, prog_bar=True, sync_dist=True)
 
         metrics = {
             "step": self.trainer.global_step,
-            "valid": np.nan,
-            "valid_peptide": np.nan,
+            "valid": agg.get("valid_loss", np.nan),
+            "valid_peptide": agg.get("valid_CELoss", np.nan),
         }
         if not self.pretrain:
-            metrics["valid_frag"] = np.nan
-            metrics["valid_frag_acc"] = np.nan
-
-        metrics["valid_peptide"] = agg.get("valid_CELoss", np.nan)
-        metrics["valid"] = agg.get("valid_loss", np.nan)
-        if not self.pretrain:
             metrics["valid_frag"] = agg.get("valid_FragLoss", np.nan)
-            metrics["valid_frag_acc"] = agg.get("valid_FragAcc", np.nan)
-
-        if "valid_CELoss" in callback_metrics:
-            metrics["valid_peptide"] = (
-                callback_metrics["valid_CELoss"].detach().item()
+            metrics["valid_frag_precision"] = agg.get(
+                "valid_FragPrecision", np.nan
             )
-
-        if not self.pretrain:
-            if "valid_FragLoss" in callback_metrics:
-                metrics["valid_frag"] = (
-                    callback_metrics["valid_FragLoss"].detach().item()
-                )
-
-        if "valid_loss" in callback_metrics:
-            metrics["valid"] = callback_metrics["valid_loss"].detach().item()
-
-        if not self.pretrain:
-            if "valid_FragAcc" in callback_metrics:
-                metrics["valid_frag_acc"] = (
-                    callback_metrics["valid_FragAcc"].detach().item()
-                )
 
         # Per-validation-file losses.
         for stem in self.val_stems:
@@ -1777,13 +1766,13 @@ class AugmentedSpec2Pep(Spec2Pep):
         if not self.pretrain:
             cols += [
                 ("Train frag", "train_frag"),
-                ("Train frag acc", "train_frag_acc"),
+                ("Train frag precision", "train_frag_precision"),
             ]
         cols += [("Valid loss", "valid"), ("Valid peptide", "valid_peptide")]
         if not self.pretrain:
             cols += [
                 ("Valid frag", "valid_frag"),
-                ("Valid frag acc", "valid_frag_acc"),
+                ("Valid frag precision", "valid_frag_precision"),
             ]
         if self.calculate_precision:
             cols += [
