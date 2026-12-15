@@ -1485,35 +1485,13 @@ class AugmentedSpec2Pep(Spec2Pep):
             )
 
         if not self.pretrain:
-            pred_cls = torch.argmax(pred_frag, dim=1)
+            pos = frag_labels == 1
+            pred_pos = torch.argmax(pred_frag, dim=1) == 1
 
-            tp = ((pred_cls == 1) & (frag_labels == 1)).sum()
-            fn = ((pred_cls == 0) & (frag_labels == 1)).sum()
-            pred_pos = (pred_cls == 1).sum()
-            actual_pos = (frag_labels == 1).sum()
-
-            self.log(
-                "train_FragPrecision",
-                tp.float() / pred_pos.clamp(min=1),
-                batch_size=max(pred_pos.item(), 1),
-                on_step=False,
-                on_epoch=True,
-                sync_dist=True,
-                prog_bar=True,
-            )
-            self.log(
-                "train_FragFNR",
-                fn.float() / actual_pos.clamp(min=1),
-                batch_size=max(actual_pos.item(), 1),
-                on_step=False,
-                on_epoch=True,
-                sync_dist=True,
-                prog_bar=True,
-            )
-
-            self._train_sums["frag_tp"] += tp.item()
-            self._train_sums["frag_fn"] += fn.item()
-            self._train_sums["frag_actual_pos"] += actual_pos.item()
+            self._train_sums["frag_tp"] += (pred_pos & pos).sum().item()
+            self._train_sums["frag_fn"] += (~pred_pos & pos).sum().item()
+            self._train_sums["frag_pred_pos"] += pred_pos.sum().item()
+            self._train_sums["frag_actual_pos"] += pos.sum().item()
 
         self.log(
             "train_loss",
@@ -1681,8 +1659,17 @@ class AugmentedSpec2Pep(Spec2Pep):
     def on_train_epoch_start(self) -> None:
         self._train_sums = collections.defaultdict(float)
 
+    _TRAIN_SUM_KEYS = (
+        "frag_tp",
+        "frag_fn",
+        "frag_pred_pos",
+        "frag_actual_pos",
+    )
+
     def on_train_epoch_end(self) -> None:
-        """Log metrics at end of train per epoch"""
+        """
+        Log the training losses and fragment metrics at the end of each epoch.
+        """
         callback_metrics = self.trainer.callback_metrics
 
         metrics = {
@@ -1698,28 +1685,49 @@ class AugmentedSpec2Pep(Spec2Pep):
             metrics["train"] = callback_metrics["train_loss"].detach().item()
 
         if not self.pretrain:
-            for key, name in [
-                ("train_FragLoss", "train_frag"),
-                ("train_FragPrecision", "train_frag_precision"),
-            ]:
-                metrics[name] = (
-                    callback_metrics[key].detach().item()
-                    if key in callback_metrics
-                    else np.nan
+            if "train_FragLoss" in callback_metrics:
+                metrics["train_frag"] = (
+                    callback_metrics["train_FragLoss"].detach().item()
                 )
+            else:
+                metrics["train_frag"] = np.nan
 
-            tp = self._train_sums.get("frag_tp", 0)
-            fn = self._train_sums.get("frag_fn", 0)
-            actual_pos = self._train_sums.get("frag_actual_pos", 0)
+            # Sum raw counts across ranks, then divide once. The fixed key
+            # list keeps the vector layout identical on every rank.
+            vec = torch.tensor(
+                [self._train_sums.get(k, 0.0) for k in self._TRAIN_SUM_KEYS],
+                dtype=torch.float64,
+                device=self.device,
+            )
+            vec = self.trainer.strategy.reduce(vec, reduce_op="sum")
+            tp, fn, pred_pos, actual_pos = vec.tolist()
+
             logger.warning(
-                "Training fragment counts: TP = %s, FN = %s, Actual positives = %s",
+                "Training fragment counts: TP = %s, FN = %s, "
+                "Predicted positives = %s, Actual positives = %s",
                 tp,
                 fn,
+                pred_pos,
                 actual_pos,
             )
-            metrics["train_frag_fnr"] = (
-                fn / actual_pos if actual_pos > 0 else np.nan
-            )
+
+            # Guard only the final denominators.
+            precision = tp / pred_pos if pred_pos > 0 else np.nan
+            fnr = fn / actual_pos if actual_pos > 0 else np.nan
+
+            metrics["train_frag_precision"] = precision
+            metrics["train_frag_fnr"] = fnr
+
+            # Already reduced across ranks, so do not sync again.
+            if not np.isnan(precision):
+                self.log(
+                    "train_FragPrecision",
+                    precision,
+                    prog_bar=True,
+                    sync_dist=False,
+                )
+            if not np.isnan(fnr):
+                self.log("train_FragFNR", fnr, prog_bar=True, sync_dist=False)
 
         self._history.append(metrics)
         self._log_history()
@@ -1728,42 +1736,55 @@ class AugmentedSpec2Pep(Spec2Pep):
         self._val_sums = collections.defaultdict(float)
         self._val_n = 0
 
+    _VAL_SUM_KEYS = (
+        "valid_CELoss",
+        "valid_loss",
+        "valid_FragLoss",
+        "frag_tp",
+        "frag_pred_pos",
+        "frag_fn",
+        "frag_actual_pos",
+    )
+
     def on_validation_epoch_end(self) -> None:
         """Log metrics at end of validation per epoch"""
         callback_metrics = self.trainer.callback_metrics
-        agg = (
-            {k: s / self._val_n for k, s in self._val_sums.items()}
-            if self._val_n
-            else {}
+
+        vec = torch.tensor(
+            [self._val_n]
+            + [self._val_sums.get(k, 0.0) for k in self._VAL_SUM_KEYS],
+            dtype=torch.float64,
+            device=self.device,
         )
+        vec = self.trainer.strategy.reduce(vec, reduce_op="sum")
+        n = vec[0].item()
+        sums = dict(zip(self._VAL_SUM_KEYS, vec[1:].tolist()))
+
+        agg = {}
+        if n:
+            agg["valid_CELoss"] = sums["valid_CELoss"] / n
+            agg["valid_loss"] = sums["valid_loss"] / n
+            if not self.pretrain:
+                agg["valid_FragLoss"] = sums["valid_FragLoss"] / n
+                agg["valid_FragPrecision"] = sums["frag_tp"] / max(
+                    sums["frag_pred_pos"], 1e-12
+                )
+                agg["valid_FragFNR"] = sums["frag_fn"] / max(
+                    sums["frag_actual_pos"], 1e-12
+                )
 
         if not self.pretrain:
-            if "frag_pred_pos" in agg:
-                agg["valid_FragPrecision"] = agg["frag_tp"] / max(
-                    agg["frag_pred_pos"], 1e-12
-                )
-            if "frag_actual_pos" in agg:
-                agg["valid_FragFNR"] = agg["frag_fn"] / max(
-                    agg["frag_actual_pos"], 1e-12
-                )
             logger.warning(
-                "Validation fragment counts: TP = %s, FN = %s, Actual positives = %s",
-                self._val_sums.get("frag_tp", 0),
-                self._val_sums.get("frag_fn", 0),
-                self._val_sums.get("frag_actual_pos", 0),
+                "Validation fragment counts: TP = %s, FN = %s, "
+                "Actual positives = %s",
+                sums["frag_tp"],
+                sums["frag_fn"],
+                sums["frag_actual_pos"],
             )
 
-        # Don't log the raw count averages as metrics.
-        log_keys = {
-            "valid_CELoss",
-            "valid_loss",
-            "valid_FragLoss",
-            "valid_FragPrecision",
-            "valid_FragFNR",
-        }
+        # Already reduced across ranks, so do not sync again.
         for k, v in agg.items():
-            if k in log_keys:
-                self.log(k, v, prog_bar=True, sync_dist=True)
+            self.log(k, v, prog_bar=True, sync_dist=False)
 
         metrics = {
             "step": self.trainer.global_step,
