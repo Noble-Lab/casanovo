@@ -1,0 +1,5 @@
+file_path	charge	precursor_mz	retention_time	sequence
+dia_preprocessed_spectra.mzML	2	979.493	3658.9796	FSGSIDSSSNSASLTISGLK
+dia_preprocessed_spectra.mzML	2	577.8309	2830.8728	LELGIGPGAATR
+dia_preprocessed_spectra.mzML	3	563.6351	5047.8479	EAVELPLTHFELYK
+dia_preprocessed_spectra.mzML	2	460.776	2826.8058	VLETFLAK
