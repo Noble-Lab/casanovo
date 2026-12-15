@@ -132,8 +132,8 @@ class AugmentedPeakEncoder(torch.nn.Module):
     def __init__(
         self,
         d_model: int = 128,
-        min_intensity_wavelength: float = 1,
-        max_intensity_wavelength: float = 1e-6,
+        min_intensity_wavelength: float = 1e-6,
+        max_intensity_wavelength: float = 1,
         min_rt_wavelength: float = 1e-6,
         max_rt_wavelength: float = 2.0,
     ) -> None:
