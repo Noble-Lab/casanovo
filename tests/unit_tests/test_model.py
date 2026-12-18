@@ -1110,6 +1110,10 @@ def test_stop_token_is_scored_with_the_peptide(monkeypatch):
         logits[0], seq + [model.stop_token], model.blank_token
     )
     assert pred.peptide_score == pytest.approx(with_stop)
+    # The residue scores are the alignment marginals, the stop's dropped,
+    # flipped back to peptide order (the tokenizer is reversed).
+    (marginals,) = model._ctc_marginals(logits, [seq + [model.stop_token]])
+    assert np.allclose(pred.aa_scores, marginals[:-1][::-1])
 
 
 def _brute_force_posterior(logits, target, blank):
@@ -1164,6 +1168,65 @@ def test_ctc_posteriors_sum_over_alignments():
     )
     assert refused is None
     assert model._ctc_posteriors(logits, [[]], [None]) == [None]
+
+
+def _brute_force_marginals(logits, target, blank):
+    """Each token's probability averaged over the frames it occupies.
+
+    Every frame path that collapses to the target is weighted by its
+    probability; a frame belongs to token i when the path is in token i's
+    run there. Blank frames belong to no token.
+    """
+    import itertools
+
+    probs = logits.double().softmax(-1)
+    num = np.zeros(len(target))
+    den = np.zeros(len(target))
+    for path in itertools.product(
+        sorted(set(target) | {blank}), repeat=logits.shape[0]
+    ):
+        owner, collapsed, prev = [], [], None
+        for c in path:
+            if c != blank and c != prev:
+                collapsed.append(c)
+            owner.append(len(collapsed) - 1 if c != blank else None)
+            prev = c
+        if collapsed != list(target):
+            continue
+        p = float(np.prod([probs[t, c].item() for t, c in enumerate(path)]))
+        for t, i in enumerate(owner):
+            if i is not None:
+                num[i] += p * probs[t, target[i]].item()
+                den[i] += p
+    return num / den
+
+
+def test_ctc_marginals_match_brute_force():
+    """Residue confidences are averages over the alignment posterior.
+
+    Checked against an enumeration of every alignment, with a repeated
+    token, whose two runs must not be merged. The targets share one
+    batch, so each is padded to the longest. Unalignable and empty
+    targets get None, so the greedy confidences stand.
+    """
+    model = _pmc_model()
+    idx = model.tokenizer.index
+    aa_a, aa_k = idx["A"], idx["K"]
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn((4, 6, model.vocab_size), generator=gen)
+    logits[:, :, [aa_a, aa_k, model.blank_token]] += 3.0
+    # Too long: A A A A needs seven frames.
+    targets = [[aa_a, aa_k], [aa_a, aa_a, aa_k], [aa_a] * 4, []]
+
+    got = model._ctc_marginals(logits, targets)
+
+    for i in range(2):
+        assert np.allclose(
+            got[i],
+            _brute_force_marginals(logits[i], targets[i], model.blank_token),
+            rtol=1e-6,
+        )
+    assert got[2:] == [None, None]
 
 
 def test_predict_step_counts_missing(monkeypatch):

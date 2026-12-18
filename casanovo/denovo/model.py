@@ -637,7 +637,9 @@ class Spec2Pep(pl.LightningModule):
         truth = torch.zeros((len(targets), width), dtype=torch.long)
         for i, target in enumerate(targets):
             if target:
-                truth[i, : len(target)] = torch.tensor(target, dtype=torch.long)
+                truth[i, : len(target)] = torch.tensor(
+                    target, dtype=torch.long
+                )
         target_lengths = torch.tensor([len(t) for t in targets])
         input_lengths = torch.full((len(targets),), n_frames, dtype=torch.long)
         device = log_probs.device
@@ -658,6 +660,150 @@ class Spec2Pep(pl.LightningModule):
             else:
                 posteriors.append(float(torch.exp(-loss[i]).item()))
         return posteriors
+
+    def _ctc_marginals(
+        self,
+        logits: torch.Tensor,
+        targets: List[List[int]],
+    ) -> List[Optional[List[float]]]:
+        """
+        Per-token confidence from the CTC alignment posterior.
+
+        ``gamma(t, i)`` is the probability that an alignment of the target
+        places token i at frame t, over every alignment that collapses to
+        it. A token's confidence is the model's probability of that token
+        at each frame, averaged with weights ``gamma(t, i)``. It replaces
+        the largest probability among the frames a greedy collapse merged
+        into the token: a maximum over a run is biased upward by how many
+        frames the run holds, so two tokens the model was equally sure of
+        could be reported differently. An average is not, and it does not
+        depend on the greedy path, so a PMC peptide is scored like a
+        greedy one.
+
+        Blank frames enter only through ``gamma``, which decides where each
+        token sits; their own probabilities belong to the peptide score
+        (`_ctc_posteriors`), not to any token. So the confidences do not
+        multiply to the peptide score.
+
+        This is not the probability that a token is correct, which would
+        need a sum over the other tokens it could have been. It is the
+        model's confidence in the token it chose, where the alignment
+        puts it.
+
+        Standard forward-backward over the extended targets
+        ``[blank, y0, blank, y1, ..., blank]`` in log space, batched
+        across spectra and extended positions and looped over frames.
+
+        Parameters
+        ----------
+        logits : torch.Tensor of shape (n_spectra, n_frames, n_tokens)
+            The frames the peptides were decoded from.
+        targets : List[List[int]]
+            The tokens to score per spectrum, in tokenizer order, the stop
+            included where one was emitted.
+
+        Returns
+        -------
+        List[Optional[List[float]]]
+            One confidence per entry of each target, or None where the
+            target is empty or cannot be aligned to the frames.
+        """
+        n_frames = logits.shape[1]
+        rows = [
+            i
+            for i, target in enumerate(targets)
+            if target and self._frames_needed(target) <= n_frames
+        ]
+        out: List[Optional[List[float]]] = [None] * len(targets)
+        if not rows:
+            return out
+
+        # Float64, and on the CPU under MPS, as in `_ctc_posteriors`.
+        if logits.device.type == "mps":
+            logits = logits.cpu()
+        log_probs = logits[rows].double().log_softmax(-1)  # (B, T, V)
+        device, blank = log_probs.device, self.blank_token
+        n_rows = len(rows)
+        lengths = torch.tensor(
+            [2 * len(targets[i]) + 1 for i in rows], device=device
+        )
+        width = int(lengths.max())
+        extended = torch.full(
+            (n_rows, width), blank, dtype=torch.long, device=device
+        )
+        for r, i in enumerate(rows):
+            extended[r, 1 : 2 * len(targets[i]) : 2] = torch.tensor(
+                targets[i], dtype=torch.long, device=device
+            )
+        position = torch.arange(width, device=device)
+        valid = position < lengths[:, None]
+        # A move s-2 -> s skips the blank between: legal onto a token that
+        # differs from the token before the blank. Onto a repeat, the
+        # blank between them is required, or the two collapse to one.
+        can_skip = torch.zeros_like(valid)
+        can_skip[:, 2:] = (extended[:, 2:] != blank) & (
+            extended[:, 2:] != extended[:, :-2]
+        )
+
+        neg = float("-inf")
+        emit = log_probs.gather(
+            2, extended[:, None, :].expand(-1, n_frames, -1)
+        )  # (B, T, width)
+        emit = emit.masked_fill(~valid[:, None, :], neg)
+
+        def shift(x: torch.Tensor, by: int) -> torch.Tensor:
+            """Move values `by` positions right (left if negative)."""
+            pad = x.new_full((n_rows, abs(by)), neg)
+            if by > 0:
+                return torch.cat([pad, x[:, :-by]], dim=1)
+            return torch.cat([x[:, -by:], pad], dim=1)
+
+        alpha = torch.full_like(emit, neg)
+        alpha[:, 0, :2] = emit[:, 0, :2]
+        for t in range(1, n_frames):
+            prev = alpha[:, t - 1]
+            jump = shift(prev, 2).masked_fill(~can_skip, neg)
+            alpha[:, t] = (
+                torch.logsumexp(
+                    torch.stack([prev, shift(prev, 1), jump]), dim=0
+                )
+                + emit[:, t]
+            )
+
+        # The backward recursion runs from the last two valid positions,
+        # which differ per spectrum. A move s -> s+2 is legal where the
+        # forward move s -> s+2 is.
+        beta = torch.full_like(emit, neg)
+        last = torch.arange(n_rows, device=device)
+        beta[last, -1, lengths - 1] = emit[last, -1, lengths - 1]
+        beta[last, -1, lengths - 2] = emit[last, -1, lengths - 2]
+        skip_back = torch.zeros_like(can_skip)
+        skip_back[:, :-2] = can_skip[:, 2:]
+        for t in range(n_frames - 2, -1, -1):
+            nxt = beta[:, t + 1]
+            jump = shift(nxt, -2).masked_fill(~skip_back, neg)
+            beta[:, t] = (
+                torch.logsumexp(
+                    torch.stack([nxt, shift(nxt, -1), jump]), dim=0
+                )
+                + emit[:, t]
+            )
+
+        # Both recursions include frame t's own emission; take one back
+        # out. The total is the same at every frame, so frame 0 serves.
+        # Padding past a target's end is -inf in all three, which would
+        # come out NaN.
+        gamma = (alpha + beta - emit).masked_fill(~valid[:, None, :], neg)
+        total = torch.logsumexp(gamma[:, 0], dim=1)  # (B,)
+        weight = (gamma - total[:, None, None]).exp()
+        # Each token's probability at each frame, averaged over the frames
+        # the alignments place it at. Odd positions hold the tokens.
+        token_probs = emit.exp()
+        confidence = (weight * token_probs).sum(1) / weight.sum(1)
+        for r, i in enumerate(rows):
+            if torch.isfinite(total[r]):
+                out[i] = confidence[r, 1 : 2 * len(targets[i]) : 2].tolist()
+        return out
 
     def _log_ctc_losses(
         self,
@@ -1476,6 +1622,23 @@ class Spec2Pep(pl.LightningModule):
                     sequences[i], scores[i], stop_scores[i] = pmc
         posteriors = self._ctc_posteriors(logits, sequences, stop_scores)
 
+        # Residue and stop confidences from the alignment posterior
+        # (`_ctc_marginals`), after the PMC loop so a PMC peptide is
+        # scored like a greedy one, and after `_ctc_posteriors`, which
+        # reads `stop_scores` as a presence flag. An unalignable target
+        # keeps its greedy confidences.
+        targets = [
+            list(tokens) + ([self.stop_token] if stop is not None else [])
+            for tokens, stop in zip(sequences, stop_scores)
+        ]
+        for i, marginals in enumerate(self._ctc_marginals(logits, targets)):
+            if marginals is None:
+                continue
+            if stop_scores[i] is not None:
+                scores[i], stop_scores[i] = marginals[:-1], marginals[-1]
+            else:
+                scores[i] = marginals
+
         predictions = []
         for (
             filename,
@@ -1515,9 +1678,10 @@ class Spec2Pep(pl.LightningModule):
             # and the product of the residue scores (`_peptide_score`)
             # only where the target cannot be aligned to the frames. Both
             # count the stop: the posterior has it in the target, the
-            # product appends it here. `aa_scores` stays the per-residue
-            # confidences, which still say which positions the decoder
-            # was unsure of, but no longer multiply to the peptide score.
+            # product appends it here. `aa_scores` are the per-residue
+            # confidences (`_ctc_marginals`), which say which positions
+            # the model was unsure of but leave out the blank frames, so
+            # they do not multiply to the peptide score.
             scored = aa_scores
             if stop is not None:
                 scored = np.append(aa_scores, stop)
