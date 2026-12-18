@@ -975,6 +975,7 @@ def test_remap_decoder_vocab_extends(tmp_path, mgf_small, tiny_config):
     assert runner.model.vocab_size == new_n + 1
     assert runner.model.blank_token == new_n
     assert runner.model.ctc_loss.blank == new_n
+    assert runner.model.ctc_loss_per_seq.blank == new_n
     assert runner.model.hparams["tokenizer"] is new_tokenizer
 
     emb_w = runner.model.decoder.token_encoder.weight.data

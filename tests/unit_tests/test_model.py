@@ -1064,11 +1064,6 @@ def test_predict_step_keeps_mass_mismatch_unpenalized(monkeypatch):
     assert matched.sequence == missed.sequence
     # Same peptide, same logits: the same score whether or not it fits.
     assert 0 <= missed.peptide_score == pytest.approx(matched.peptide_score)
-    # Aggregated as upstream does, so the reported score stays the
-    # product of the reported residue scores.
-    assert matched.peptide_score == pytest.approx(
-        float(np.prod(matched.aa_scores))
-    )
 
 
 def test_stop_token_is_scored_with_the_peptide(monkeypatch):
@@ -1085,8 +1080,6 @@ def test_stop_token_is_scored_with_the_peptide(monkeypatch):
     logits = torch.full((1, 8, model.vocab_size), -10.0)
     for frame, token in enumerate(seq):
         logits[0, frame, token] = 5.0
-    # Deliberately less certain than the residues, so its contribution
-    # to the product is visible.
     logits[0, 3, model.stop_token] = 2.0
     logits[0, 4:, model.blank_token] = 5.0
 
@@ -1109,13 +1102,68 @@ def test_stop_token_is_scored_with_the_peptide(monkeypatch):
     )
 
     _, _, (stop_conf,) = model._ctc_decode(logits)
-    assert stop_conf is not None and stop_conf < 1
-    # Reported residues exclude the stop; the peptide score includes it.
+    assert stop_conf is not None
+    # Reported residues exclude the stop; the peptide score includes it,
+    # as the last token of the target whose posterior it is.
     assert len(pred.aa_scores) == len(seq)
-    assert pred.peptide_score == pytest.approx(
-        float(np.prod(pred.aa_scores)) * stop_conf
+    with_stop = _brute_force_posterior(
+        logits[0], seq + [model.stop_token], model.blank_token
     )
-    assert pred.peptide_score < float(np.prod(pred.aa_scores))
+    assert pred.peptide_score == pytest.approx(with_stop)
+
+
+def _brute_force_posterior(logits, target, blank):
+    """P(target) summed over every frame path that collapses to it.
+
+    Only the target's symbols and the blank can appear on such a path,
+    so the enumeration runs over those alone.
+    """
+    import itertools
+
+    probs = logits.double().softmax(-1)
+    total = 0.0
+    for path in itertools.product(
+        sorted(set(target) | {blank}), repeat=logits.shape[0]
+    ):
+        collapsed, prev = [], None
+        for c in path:
+            if c != prev and c != blank:
+                collapsed.append(c)
+            prev = c
+        if collapsed == list(target):
+            total += float(
+                np.prod([probs[t, c].item() for t, c in enumerate(path)])
+            )
+    return total
+
+
+def test_ctc_posteriors_sum_over_alignments():
+    """The peptide score is the sum over alignments, repeats included.
+
+    A repeated token needs a blank between its emissions, and a target
+    with no room for one is refused rather than scored 1
+    (``zero_infinity``).
+    """
+    model = _pmc_model()
+    idx = model.tokenizer.index
+    aa_a, aa_k = idx["A"], idx["K"]
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn((1, 5, model.vocab_size), generator=gen)
+    logits[0, :, [aa_a, aa_k, model.blank_token]] += 3.0
+
+    for target in ([aa_a, aa_k], [aa_a, aa_a, aa_k]):
+        (posterior,) = model._ctc_posteriors(logits, [target], [None])
+        assert posterior == pytest.approx(
+            _brute_force_posterior(logits[0], target, model.blank_token),
+            rel=1e-5,
+        )
+
+    # A A A needs five frames; with three it cannot be aligned.
+    (refused,) = model._ctc_posteriors(
+        logits[:, :3], [[aa_a, aa_a, aa_a]], [None]
+    )
+    assert refused is None
+    assert model._ctc_posteriors(logits, [[]], [None]) == [None]
 
 
 def test_predict_step_counts_missing(monkeypatch):

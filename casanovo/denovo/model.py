@@ -215,6 +215,13 @@ class Spec2Pep(pl.LightningModule):
         self.ctc_loss = torch.nn.CTCLoss(
             blank=self.blank_token, zero_infinity=True
         )
+        # The same loss per spectrum and not divided by target length:
+        # exp(-loss) is then the probability of the target (the peptide
+        # score, `_ctc_posteriors`). No parameters, so checkpoints are
+        # unaffected.
+        self.ctc_loss_per_seq = torch.nn.CTCLoss(
+            blank=self.blank_token, reduction="none", zero_infinity=True
+        )
         self._ctc_infeasible_warned = False
         self._pmc_size_warned = False
         self._pmc_vocab_warned = False
@@ -561,6 +568,96 @@ class Spec2Pep(pl.LightningModule):
             input_lengths.cpu(),
             target_lengths.cpu(),
         ).to(device)
+
+    def _frames_needed(self, target: List[int]) -> int:
+        """
+        Frames an alignment of ``target`` needs at a minimum.
+
+        One per token, plus a blank between each pair of repeated tokens,
+        which CTC requires or the pair collapses to one.
+        """
+        repeats = sum(1 for a, b in zip(target, target[1:]) if a == b)
+        return len(target) + repeats
+
+    def _ctc_posteriors(
+        self,
+        logits: torch.Tensor,
+        sequences: List[List[int]],
+        stops: List[Optional[float]],
+    ) -> List[Optional[float]]:
+        """
+        ``P(peptide | spectrum)`` for each decoded peptide, summed over
+        every frame alignment that collapses to it.
+
+        This is ``exp(-loss)`` of the CTC loss the model is trained on,
+        not divided by target length: the CTC forward algorithm's sum over
+        alignments, the quantity pi-PrimeNovo's beam score approximates.
+        It replaces the product of per-residue confidences, where each
+        residue's confidence is the largest probability among the frames
+        merged into it. A maximum over a run is biased upward by how many
+        frames the run holds, so that product is neither the probability
+        of the greedy path nor that of the peptide. Decoding is untouched:
+        the same peptides come out, and a PMC path is scored like a greedy
+        one.
+
+        The target is the decoded tokens plus the stop where one was
+        emitted, as the training targets carry it (``add_stop``).
+
+        Parameters
+        ----------
+        logits : torch.Tensor of shape (n_spectra, n_frames, n_tokens)
+            The frames the peptides were decoded from.
+        sequences : List[List[int]]
+            The decoded tokens per spectrum, in tokenizer order.
+        stops : List[Optional[float]]
+            The stop's confidence, where one was emitted. Only whether it
+            exists matters here, not its value.
+
+        Returns
+        -------
+        List[Optional[float]]
+            The posterior per spectrum, or None where there is nothing to
+            score or the target cannot be aligned to the frames at all.
+        """
+        targets = [
+            list(tokens) + ([self.stop_token] if stop is not None else [])
+            for tokens, stop in zip(sequences, stops)
+        ]
+        width = max((len(t) for t in targets), default=0)
+        if not width:
+            return [None] * len(sequences)
+
+        # Float64: near a score of 1, float32 resolves only ~6e-8 and
+        # ties distinct peptides; one CTC pass a batch costs little.
+        # MPS has no float64, and no CTC kernel either (see `_ctc`).
+        if logits.device.type == "mps":
+            logits = logits.cpu()
+        log_probs = _ctc_log_probs(logits.double())  # (T, B, V)
+        n_frames = log_probs.shape[0]
+        truth = torch.zeros((len(targets), width), dtype=torch.long)
+        for i, target in enumerate(targets):
+            if target:
+                truth[i, : len(target)] = torch.tensor(target, dtype=torch.long)
+        target_lengths = torch.tensor([len(t) for t in targets])
+        input_lengths = torch.full((len(targets),), n_frames, dtype=torch.long)
+        device = log_probs.device
+        loss = self.ctc_loss_per_seq(
+            log_probs.to(device),
+            truth.to(device),
+            input_lengths.to(device),
+            target_lengths.to(device),
+        )
+
+        posteriors = []
+        for i, target in enumerate(targets):
+            # `zero_infinity` turns an unalignable target's infinite loss
+            # into zero, which would come back as a probability of one.
+            # Those are refused here rather than reported.
+            if not target or self._frames_needed(target) > n_frames:
+                posteriors.append(None)
+            else:
+                posteriors.append(float(torch.exp(-loss[i]).item()))
+        return posteriors
 
     def _log_ctc_losses(
         self,
@@ -1377,9 +1474,19 @@ class Spec2Pep(pl.LightningModule):
                 # so keep the greedy peptide instead.
                 if pmc is not None and len(pmc[0]) >= self.min_peptide_len:
                     sequences[i], scores[i], stop_scores[i] = pmc
+        posteriors = self._ctc_posteriors(logits, sequences, stop_scores)
 
         predictions = []
-        for filename, scan, charge, prec_mz, tokens, confs, stop in zip(
+        for (
+            filename,
+            scan,
+            charge,
+            prec_mz,
+            tokens,
+            confs,
+            stop,
+            posterior,
+        ) in zip(
             batch["peak_file"],
             batch["scan_id"],
             batch["precursor_charge"],
@@ -1387,6 +1494,7 @@ class Spec2Pep(pl.LightningModule):
             sequences,
             scores,
             stop_scores,
+            posteriors,
         ):
             # Beam search withheld these; CTC decoding replaced it
             # without replacing the rule.
@@ -1403,15 +1511,19 @@ class Spec2Pep(pl.LightningModule):
             if self.tokenizer.reverse:
                 aa_scores = aa_scores[::-1]
 
-            # The peptide score is the product of the residue scores
-            # (see _peptide_score). The product also survives the
-            # N-terminal score merge in `on_predict_batch_end`, which a
-            # mean does not. The stop is scored with the peptide, as
-            # upstream counts it, but is not reported among the residues.
+            # The peptide score is the CTC posterior (`_ctc_posteriors`),
+            # and the product of the residue scores (`_peptide_score`)
+            # only where the target cannot be aligned to the frames. Both
+            # count the stop: the posterior has it in the target, the
+            # product appends it here. `aa_scores` stays the per-residue
+            # confidences, which still say which positions the decoder
+            # was unsure of, but no longer multiply to the peptide score.
             scored = aa_scores
             if stop is not None:
                 scored = np.append(aa_scores, stop)
-            peptide_score = float(_peptide_score(scored))
+            peptide_score = float(
+                _peptide_score(scored) if posterior is None else posterior
+            )
 
             predictions.append(
                 psm.PepSpecMatch(

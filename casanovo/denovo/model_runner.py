@@ -994,6 +994,9 @@ class ModelRunner:
         self.model.ctc_loss = torch.nn.CTCLoss(
             blank=self.model.blank_token, zero_infinity=True
         )
+        self.model.ctc_loss_per_seq = torch.nn.CTCLoss(
+            blank=self.model.blank_token, reduction="none", zero_infinity=True
+        )
         self.model.hparams["tokenizer"] = new_tokenizer
 
 
