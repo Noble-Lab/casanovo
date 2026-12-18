@@ -11,8 +11,12 @@
 
 # The minimum length of considered peptides.
 min_peptide_len: 6
-# The maximum length of considered peptides.
+# The maximum length of considered peptides. Database search only, and the
+# floor for decoder_frames.
 max_peptide_len: 100
+# CTC frames the decoder emits: a compute budget, not a length limit. Must
+# cover a peptide's length plus one frame per repeated residue.
+decoder_frames: 100
 # Number of spectra in one inference batch.
 predict_batch_size: 1024
 # Number of PSMs for each spectrum.
@@ -65,8 +69,8 @@ max_mods: 1
 # amino acid (or "nterm" for an N-terminal mod) and `mod_residue` is a key from
 # the "residues" dictionary.
 # Example: "M:M[Oxidation],nterm:[Carbamyl]-"
-allowed_fixed_mods: "C:C[Carbamidomethyl]"
-allowed_var_mods: "M:M[Oxidation],N:N[Deamidated],Q:Q[Deamidated],nterm:[Acetyl]-,nterm:[Carbamyl]-,nterm:[Ammonia-loss]-,nterm:[+25.980265]-"
+allowed_fixed_mods: ""
+allowed_var_mods: "C:C[Carbamidomethyl],C:C[Cysteinyl],M:M[Oxidation],nterm:[Acetyl]-,nterm:[Ammonia-loss]-"
 
 
 ###
@@ -129,8 +133,15 @@ cosine_schedule_period_iters: 600_000
 learning_rate: 5e-4
 # Regularization term for weight updates.
 weight_decay: 1e-5
-# Amount of label smoothing when computing the training loss.
-train_label_smoothing: 0.01
+# Learning rate for the Muon group (hidden matrices), on its own scale.
+muon_lr: 0.002
+# Momentum for the Muon group.
+muon_momentum: 0.95
+# Decoder layers (1-based) that also score their hidden states for an
+# auxiliary CTC loss. Empty disables it.
+inter_ctc_layers: [1, 3, 5, 7]
+# Share of the training loss carried by those auxiliary predictions.
+inter_ctc_weight: 0.5
 
 # TRAINING/INFERENCE OPTIONS
 # Number of spectra in one training batch.
@@ -156,7 +167,7 @@ calculate_precision: false
 accumulate_grad_batches: 1
 # The value at which to clip gradients. Leave blank / set to `None` to disable
 # gradient clipping.
-gradient_clip_val: 1.0 
+gradient_clip_val: 2.0
 # The gradient clipping algorithm to use.
 # Must be one of: "value", "norm", or `None`.
 # "value": The gradient values are clipped to the range [-gradient_clip_val, gradient_clip_val]
@@ -201,14 +212,9 @@ residues:
   "C[Carbamidomethyl]": 160.030649        # Cys carbamidomethylation: 103.009185 + 57.021464
   "C[Cysteinyl]": 222.013285              # Cys cysteinylation: 103.009185 + 119.004100
   "M[Oxidation]": 147.035400              # Met oxidation: 131.040485 + 15.994915
-  "N[Deamidated]": 115.026943             # Asn deamidation: 114.042927 +  0.984016
-  "Q[Deamidated]": 129.042594             # Gln deamidation: 128.058578 +  0.984016
   # N-terminal modifications.
   "[Acetyl]-": 42.010565                  # Acetylation
-  "[Carbamyl]-": 43.005814                # Carbamylation
   "[Ammonia-loss]-": -17.026549           # Ammonia loss
-  "[+25.980265]-": 25.979265              # Carbamylation and ammonia loss: 43.005814 - 17.026549
-  "[Carbamyl][Ammonia-loss]-": 25.979265  # Carbamylation and ammonia loss: 43.005814 - 17.026549
 
 # When fine-tuning with a vocabulary that extends the checkpoint's, map each
 # new token to an existing token whose weights should be used for initialization.
