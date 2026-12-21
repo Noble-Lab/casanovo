@@ -1,9 +1,17 @@
 """Peptide spectrum match dataclass."""
 
 import dataclasses
+import functools
+import re
 from typing import Iterable, Optional, Tuple
 
 import spectrum_utils.proforma
+
+# Peptides with at most one N-terminal modification and one modification per
+# residue, as Casanovo predicts them, are read token by token.
+_SIMPLE_PEPTIDE = re.compile(r"(\[[^\[\]]+\]-)?(?:[A-Z](?:\[[^\[\]]+\])?)+")
+_TOKEN = re.compile(r"(\[[^\[\]]+\]-)|([A-Z](?:\[[^\[\]]+\])?)")
+_MOD = re.compile(r"\[[^\[\]]+\]-?")
 
 
 @dataclasses.dataclass
@@ -93,6 +101,31 @@ class PepSpecMatch:
 
         return f"{pos}-[{mod.mass:+.4f}]"
 
+    @staticmethod
+    @functools.lru_cache(maxsize=None)
+    def _get_token_mod_string(token: str) -> str:
+        """
+        Format the modification of one ProForma token without its position.
+
+        Parameters
+        ----------
+        token : str
+            A modified residue, such as ``"M[Oxidation]"``, or an
+            N-terminal modification, such as ``"[Acetyl]-"``.
+
+        Returns
+        -------
+        str
+            The mzTab-formatted modification string without the position
+            prefix.
+        """
+        if token.endswith("-"):
+            token += "A"
+        proteoform = spectrum_utils.proforma.parse(token)[0]
+        (mod,) = proteoform.modifications
+        mod_string = PepSpecMatch._get_mod_string(mod, proteoform.sequence)
+        return mod_string.split("-", 1)[1]
+
     @property
     def _proteoform(self) -> spectrum_utils.proforma.Proteoform:
         """
@@ -121,6 +154,8 @@ class PepSpecMatch:
         str
             The peptide sequence stripped of modification annotations.
         """
+        if _SIMPLE_PEPTIDE.fullmatch(self.sequence):
+            return _MOD.sub("", self.sequence)
         return self._proteoform.sequence
 
     @property
@@ -135,6 +170,21 @@ class PepSpecMatch:
             ``"0-Acetyl (N-term):MOD:00000; 5-[+15.9949]"``).
             Returns ``"null"`` if the peptide has no modifications.
         """
+        if _SIMPLE_PEPTIDE.fullmatch(self.sequence):
+            mod_strings, pos = [], 0
+            for n_term, residue in _TOKEN.findall(self.sequence):
+                if n_term:
+                    mod_strings.append(
+                        f"0-{self._get_token_mod_string(n_term)}"
+                    )
+                    continue
+                pos += 1
+                if len(residue) > 1:
+                    mod_strings.append(
+                        f"{pos}-{self._get_token_mod_string(residue)}"
+                    )
+            return "; ".join(mod_strings) or "null"
+
         mods = self._proteoform.modifications or []
         if not mods:
             return "null"

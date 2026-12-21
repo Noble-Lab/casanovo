@@ -1,28 +1,36 @@
 """Training and testing functionality for the de novo peptide sequencing
 model."""
 
+import concurrent.futures
+import contextlib
+import copy
+import ctypes
 import glob
 import logging
 import math
 import os
 import tempfile
+import threading
 import warnings
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Union
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import lightning.pytorch as pl
 import lightning.pytorch.loggers
 import numpy as np
+import threadpoolctl
 import torch
+import tqdm
 from depthcharge.tokenizers import PeptideTokenizer
 from depthcharge.tokenizers.peptides import MskbPeptideTokenizer
+from lightning.pytorch.accelerators import CPUAccelerator
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.strategies import DDPStrategy
 from torch.utils.data import DataLoader
 
 from .. import utils
 from ..config import Config
-from ..data import db_utils, ms_io
+from ..data import db_utils, ms_io, psm
 from ..denovo.dataloaders import DeNovoDataModule
 from ..denovo.evaluate import (
     aa_match_batch,
@@ -340,6 +348,7 @@ class ModelRunner:
         peak_path: Iterable[str],
         results_path: str,
         evaluate: bool = False,
+        n_cpus: int = 1,
     ) -> None:
         """
         Predict peptide sequences with a trained Casanovo model.
@@ -359,6 +368,9 @@ class ModelRunner:
             Note: peak_path must point to annotated MS data files when
             running model evaluation. Files that are not an annotated
             peak file format will be ignored if evaluate is set to true.
+        n_cpus : int
+            The number of prediction threads on CPU, each with one
+            PyTorch thread.
         """
         self.writer = ms_io.MztabWriter(results_path)
         self.writer.set_metadata(
@@ -415,10 +427,84 @@ class ModelRunner:
             raise
 
         predict_dataloader = self.loaders.predict_dataloader()
-        self.trainer.predict(self.model, predict_dataloader)
+        if n_cpus > 1 and not self._can_predict_in_threads():
+            logger.warning(
+                "Ignoring %d CPUs: several threads need the CPU accelerator "
+                "and 32-bit precision.",
+                n_cpus,
+            )
+            n_cpus = 1
+        if n_cpus > 1:
+            self._predict_in_threads(predict_dataloader, n_cpus)
+        else:
+            self.trainer.predict(self.model, predict_dataloader)
 
         if evaluate:
             self.log_metrics(predict_dataloader)
+
+    def _can_predict_in_threads(self) -> bool:
+        """
+        Check whether prediction can run in several threads.
+
+        Returns
+        -------
+        bool
+            True on the CPU accelerator with 32-bit precision.
+        """
+        return (
+            isinstance(self.trainer.accelerator, CPUAccelerator)
+            and self.config.precision == "32-true"
+        )
+
+    def _predict_in_threads(
+        self, dataloader: DataLoader, n_threads: int
+    ) -> None:
+        """
+        Predict peptides in several threads with one PyTorch thread each.
+
+        Beam search multiplies small matrices, so several single-threaded
+        predictions are faster than one prediction with many threads.
+
+        Parameters
+        ----------
+        dataloader : DataLoader
+            The spectra to predict.
+        n_threads : int
+            The number of prediction threads.
+        """
+        self.model.eval()
+        self.model.on_predict_start()
+        # Loading the batches during prediction slows the threads.
+        batches = list(dataloader)
+        thread_data = threading.local()
+
+        def predict(batch):
+            if not hasattr(thread_data, "model"):
+                # Beam search keeps state on the model, for example
+                # n_missing_predictions. The copy shares the weights, but not
+                # this state.
+                thread_data.model = copy.copy(self.model)
+            return _predict_batch(thread_data.model, batch)
+
+        n_torch_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        pool = concurrent.futures.ThreadPoolExecutor(
+            n_threads, initializer=torch.init_num_threads
+        )
+        try:
+            # The BLAS library has its own thread pool.
+            with threadpoolctl.threadpool_limits(1), _keep_freed_memory():
+                for psms, n_missing in tqdm.tqdm(
+                    pool.map(predict, batches),
+                    total=len(batches),
+                    desc="Predicting",
+                    unit="batch",
+                ):
+                    self.model.on_predict_batch_end(psms)
+                    self.model.n_missing_predictions += n_missing
+        finally:
+            pool.shutdown(cancel_futures=True)
+            torch.set_num_threads(n_torch_threads)
 
     def initialize_trainer(
         self, train: bool, *, enable_progress_bar: bool = True
@@ -666,6 +752,8 @@ class ModelRunner:
                 )
 
         self._validate_vocab_compatibility()
+        if not train:
+            self.model.zero_subnormal_weights()
 
     def initialize_data_module(
         self,
@@ -1006,3 +1094,54 @@ def _get_peak_filenames(
         )
 
     return sorted(list(found_files))
+
+
+@contextlib.contextmanager
+def _keep_freed_memory():
+    """
+    Keep freed memory in the process while the threads predict.
+
+    By default, glibc gives large blocks back to the operating system,
+    and the threads then lose time to page faults. This has no effect
+    with other C libraries.
+    """
+    try:
+        libc = ctypes.CDLL(None)
+        libc.gnu_get_libc_version  # Only glibc has this function.
+        mallopt = libc.mallopt
+    except (AttributeError, OSError, TypeError):
+        yield
+        return
+    # The mallopt parameters and their glibc defaults.
+    m_trim_threshold, m_mmap_max = -1, -4
+    mallopt(m_mmap_max, 0)
+    mallopt(m_trim_threshold, 256 * 1024**2)
+    try:
+        yield
+    finally:
+        mallopt(m_mmap_max, 65536)
+        mallopt(m_trim_threshold, 128 * 1024)
+
+
+def _predict_batch(
+    model: Spec2Pep, batch: Dict[str, torch.Tensor]
+) -> Tuple[List[psm.PepSpecMatch], int]:
+    """
+    Predict the peptides of one batch in a prediction thread.
+
+    Parameters
+    ----------
+    model : Spec2Pep
+        The model of the prediction thread.
+    batch : Dict[str, torch.Tensor]
+        A batch from the predict DataLoader.
+
+    Returns
+    -------
+    Tuple[List[psm.PepSpecMatch], int]
+        The predicted PSMs and the number of spectra without a prediction.
+    """
+    model.n_missing_predictions = 0
+    with torch.inference_mode():
+        psms = model.predict_step(batch)
+    return psms, model.n_missing_predictions

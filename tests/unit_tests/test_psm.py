@@ -118,3 +118,26 @@ def test_parse_sequence():
         "4-Oxidation (M):UNIMOD:35; "
         "6-Carbamidomethyl (C):UNIMOD:4"
     )
+
+
+def test_token_mod_strings_match_parser():
+    psm.PepSpecMatch._get_token_mod_string.cache_clear()
+    for sequence in [
+        "ACDMK",
+        "[Acetyl]-M[Oxidation]KC[Carbamidomethyl]M[Oxidation]",
+        "[+25.980265]-QN[Deamidated]K",
+        "AC[-17.027]K",
+    ]:
+        match = psm.PepSpecMatch(sequence, ("file", "0"), 0.5, 2, 0, 0, [])
+        proteoform = match._proteoform
+        expected = "; ".join(
+            match._get_mod_string(mod, proteoform.sequence)
+            for mod in proteoform.modifications or []
+        )
+        assert match.aa_sequence == proteoform.sequence
+        assert match.modifications == (expected or "null")
+
+    # Each distinct modified token is parsed once.
+    cache_info = psm.PepSpecMatch._get_token_mod_string.cache_info()
+    assert cache_info.currsize == 6
+    assert cache_info.hits == 1
