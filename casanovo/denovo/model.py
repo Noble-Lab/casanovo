@@ -105,7 +105,8 @@ class Spec2Pep(pl.LightningModule):
     n_beams : int
         Number of beams used during beam search decoding.
     top_match : int
-        Number of PSMs to return for each spectrum.
+        Number of PSMs to return for each spectrum. Used by database
+        search only: CTC decoding returns at most one.
     n_log : int
         The number of epochs to wait between logging messages.
     warmup_iters : int

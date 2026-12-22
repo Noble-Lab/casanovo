@@ -19,7 +19,8 @@ max_peptide_len: 100
 decoder_frames: 100
 # Number of spectra in one inference batch.
 predict_batch_size: 1024
-# Number of PSMs for each spectrum.
+# Number of PSMs for each spectrum. Database search only for now: de novo
+# sequencing reports at most one PSM per spectrum, whatever this is set to.
 top_match: 1
 # The hardware accelerator to use. Must be one of:
 # "cpu", "gpu", "tpu", "ipu", "hpu", "mps", or "auto".

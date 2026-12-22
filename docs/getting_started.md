@@ -117,14 +117,12 @@ Casanovo can predict peptide sequences for MS/MS spectra in mzML, mzXML, and MGF
 Input paths may be individual files or glob patterns, for example `casanovo sequence data/*.mgf`.
 This will write peptide predictions for the given MS/MS spectra to the specified output file in mzTab format.
 
-By default, Casanovo reports the single top-scoring candidate peptide per spectrum.
-To retrieve multiple candidates per spectrum (e.g. for downstream re-ranking), set `top_match` in the configuration file:
+Casanovo reports at most one peptide per spectrum.
 
-```yaml
-top_match: 5
+```{note}
+The `top_match` configuration option currently has no effect on *de novo* sequencing, because the non-autoregressive decoder returns a single peptide per spectrum.
+It still sets the number of candidates reported per spectrum in database search mode.
 ```
-
-Each candidate will appear as a separate row in the mzTab output, distinguished by the `PSM_ID` field.
 
 ### Evaluate *De Novo* Sequencing Performance
 
@@ -138,7 +136,6 @@ casanovo sequence annotated_spectra.mgf --evaluate
 
 To evaluate the peptide predictions, ground truth peptide labels must to be provided as an annotated MGF file where the peptide sequence is denoted in the `SEQ` field. 
 Compatible MGF files are available from [MassIVE-KB](https://massive.ucsd.edu/ProteoSAFe/static/massive-kb-libraries.jsp).
-Note that the `--evaluate` flag requires that `top_match` is set to 1 in the configuration file.
 
 The end-of-run report also includes the average precision (the area under the precision-coverage curve).
 The mzTab output includes extra evaluation columns if at least one PSM has an evaluation result (see [File Formats](file_formats.md)).
