@@ -926,6 +926,28 @@ def test_pmc_decode_coarse_resolution(monkeypatch):
     assert model._fits_precursor_mass(tokens, precursor_mass)
 
 
+def test_pmc_grid_holds_accumulated_rounding():
+    """A repeated residue's rounding error adds up and must still fit.
+
+    Every A rounds up by 0.003 Da on the 0.01 Da grid, so a long run of
+    them ends well above the bin of its exact mass.
+    """
+    model = _pmc_model()
+    model.precursor_mass_tol = 1.0
+    model.isotope_error_range = (0, 0)
+    aa_a, blank = model.tokenizer.index["A"], model.blank_token
+    n_res, n_frames = 43, 101
+    logits = torch.full((n_frames, model.vocab_size), -12.0)
+    logits[:, blank] = 5.0
+    logits[: 2 * n_res : 2, aa_a] = 10.0
+    mass = n_res * model.token_masses[aa_a].item() + denovo.model.H2O_MASS
+
+    result = model._pmc_decode(logits, mass)
+
+    assert result is not None
+    assert result[0] == [aa_a] * n_res
+
+
 def test_pmc_decode_emits_one_stop():
     """The stop is scored once, however tempting a second one is.
 
@@ -1227,6 +1249,62 @@ def test_ctc_marginals_match_brute_force():
             rtol=1e-6,
         )
     assert got[2:] == [None, None]
+
+
+def test_ctc_marginals_chunks_keep_order(monkeypatch):
+    """Splitting the batch to bound memory changes no score or its row."""
+    model = _pmc_model()
+    aa_a, aa_k = model.tokenizer.index["A"], model.tokenizer.index["K"]
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn((5, 8, model.vocab_size), generator=gen)
+    targets = [[aa_a], [aa_k, aa_a, aa_k], [], [aa_a, aa_k], [aa_k] * 4]
+    whole = model._ctc_marginals(logits, targets)
+
+    # Room for two of the shorter targets, and less than the longest one.
+    monkeypatch.setattr(denovo.model, "MARGINALS_MAX_CELLS", 8 * 5 * 2)
+    chunked = model._ctc_marginals(logits, targets)
+
+    assert whole[2] is None and chunked[2] is None
+    for i in (0, 1, 3, 4):
+        assert len(chunked[i]) == len(targets[i])
+        assert np.allclose(chunked[i], whole[i])
+
+
+def test_predict_step_unalignable_keeps_greedy_scores(monkeypatch):
+    """A peptide CTC cannot align keeps the scores it was decoded with.
+
+    The middle frame's misplaced N-terminal modification is replaced by
+    its best residue, A, which leaves A A A decoded from three frames.
+    CTC needs five for it, so there is no posterior to report.
+    """
+    model = _pmc_model()
+    model.min_peptide_len = 3
+    aa_a = model.tokenizer.index["A"]
+    nterm = model.nterm_idx.tolist()[0]
+    logits = torch.full((1, 3, model.vocab_size), -10.0)
+    logits[0, :, aa_a] = torch.tensor([3.0, 2.0, 4.0])
+    logits[0, 1, nterm] = 5.0
+
+    mass = 3 * model.token_masses[aa_a].item() + denovo.model.H2O_MASS
+    monkeypatch.setattr(model, "_forward_step", lambda batch: (logits, None))
+    monkeypatch.setattr(
+        model,
+        "_process_batch",
+        lambda batch: (None, None, torch.tensor([[mass]]), None),
+    )
+    (tokens,), (confs,), (stop,) = model._ctc_decode(logits)
+    assert tokens == [aa_a] * 3 and stop is None
+
+    (pred,) = model.predict_step(
+        {
+            "peak_file": ["a.mgf"],
+            "scan_id": [1],
+            "precursor_charge": torch.tensor([2]),
+            "precursor_mz": torch.tensor([100.0]),
+        }
+    )
+    assert np.allclose(pred.aa_scores, confs[::-1])
+    assert pred.peptide_score == pytest.approx(float(np.prod(confs)))
 
 
 def test_predict_step_counts_missing(monkeypatch):
