@@ -122,13 +122,12 @@ MTD	software[1]-setting[7]	predict_batch_size = 1024
 MTD	software[1]-setting[8]	top_match = 1
 MTD	software[1]-setting[9]	accelerator = auto
 MTD	software[1]-setting[10]	devices = None
-MTD	software[1]-setting[11]	n_beams = 1
 MTD	software[1]-setting[12]	enzyme = trypsin
 MTD	software[1]-setting[13]	digestion = full
 MTD	software[1]-setting[14]	missed_cleavages = 0
 MTD	software[1]-setting[15]	max_mods = 1
 MTD	software[1]-setting[16]	allowed_fixed_mods = C:C[Carbamidomethyl]
-MTD	software[1]-setting[17]	allowed_var_mods = M:M[Oxidation],N:N[Deamidated],Q:Q[Deamidated],nterm:[Acetyl]-,nterm:[Carbamyl]-,nterm:[Ammonia-loss]-,nterm:[+25.980265]-
+MTD	software[1]-setting[17]	allowed_var_mods = M:M[Oxidation],N:N[Deamidated],Q:Q[Deamidated],nterm:[Acetyl]-,nterm:[Carbamyl]-,nterm:[Ammonia-loss]-
 MTD	software[1]-setting[18]	random_seed = 454
 MTD	software[1]-setting[19]	n_log = 1
 MTD	software[1]-setting[20]	tb_summarywriter = False
@@ -151,7 +150,6 @@ MTD	software[1]-setting[36]	warmup_iters = 100000
 MTD	software[1]-setting[37]	cosine_schedule_period_iters = 600000
 MTD	software[1]-setting[38]	learning_rate = 0.0005
 MTD	software[1]-setting[39]	weight_decay = 1e-05
-MTD	software[1]-setting[40]	train_label_smoothing = 0.01
 MTD	software[1]-setting[41]	train_batch_size = 32
 MTD	software[1]-setting[42]	max_epochs = 30
 MTD	software[1]-setting[43]	num_sanity_val_steps = 0
@@ -230,7 +228,7 @@ They are omitted when not evaluating and when no PSM could be scored.
 ```{note}
 The PSM identifier in the `PSM_ID` column is not necessarily identical to the spectrum index in the `spectra_ref` column, even for MGF files.
 - `PSM_ID` is one-based, whereas spectrum indices in `spectra_ref` are zero-based.
-- If multiple predictions are included per spectrum (configuration option `top_match`), each PSM will have a different identifier, but spectrum references will overlap.
+- If multiple predictions are included per spectrum (configuration option `top_match`, database search only), each PSM will have a different identifier, but spectrum references will overlap.
 ```
 
 ## Casanovo Configuration
@@ -251,7 +249,7 @@ After editing, specify your custom configuration file when running Casanovo with
 
 The configuration file is divided into sections, each containing options that are relevant to different phases of Casanovo's operation.
 The first section contains options used to configure Casanovo during *de novo* peptide sequencing, followed by options in the second section that can only be modified when training a new model.
-For example, the `top_match` option in the first section makes it possible to flexibly report multiple PSMs per spectrum during _de novo_ peptide sequencing.
+For example, the `min_peptide_len` option in the first section sets the shortest peptide that is reported during _de novo_ peptide sequencing.
 In contrast, setting a different value for the `max_peaks` option in the second section is only possible when training a new model, and cannot be modified when predicting with a previously trained model that uses a different configuration.
 
 ```{tip}

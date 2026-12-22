@@ -9,13 +9,29 @@
 # parameters when running Casanovo in database search mode.
 ###
 
+# Max absolute difference allowed with respect to observed precursor m/z.
+# de novo: precise mass control searches for a peptide inside this window
+# when the greedy prediction misses it.
+# database search: Select candidate peptides within the specified precursor m/z
+# tolerance.
+# Set to "inf" (with quotation marks) to disable the filter entirely, which
+# is also how precise mass control (PMC) is turned off.
+precursor_mass_tol: 50  # ppm
+# Isotopes to consider when comparing predicted and observed precursor m/z's.
+# PMC needs [0, 3]: precursors are often picked at the +2 or +3 isotope peak.
+isotope_error_range: [0, 3]
 # The minimum length of considered peptides.
 min_peptide_len: 6
-# The maximum length of considered peptides.
+# The maximum length of considered peptides. Database search only, and the
+# floor for decoder_frames.
 max_peptide_len: 100
+# CTC frames the decoder emits: a compute budget, not a length limit. Must
+# cover a peptide's length plus one frame per repeated residue.
+decoder_frames: 100
 # Number of spectra in one inference batch.
 predict_batch_size: 1024
-# Number of PSMs for each spectrum.
+# Number of PSMs for each spectrum. Database search only for now: de novo
+# sequencing reports at most one PSM per spectrum, whatever this is set to.
 top_match: 1
 # The hardware accelerator to use. Must be one of:
 # "cpu", "gpu", "tpu", "ipu", "hpu", "mps", or "auto".
@@ -27,23 +43,8 @@ devices:
 
 
 ###
-# The following parameters are unique to Casanovo's de novo sequencing mode.
-###
-
-# Number of beams used in beam search.
-n_beams: 1
-
-
-###
 # The following parameters are unique to Casanovo's database search mode.
 ###
-
-# Max absolute difference allowed with respect to observed precursor m/z.
-# Only peptides within the specified precursor m/z tolerance are considered.
-precursor_mass_tol: 50 
-
-# Isotopes to consider when comparing predicted and observed precursor m/z's.
-isotope_error_range: [0, 1]
 
 # Enzyme for in silico digestion, used to generate candidate peptides.
 # See pyteomics.parser.expasy_rules for valid enzymes.
@@ -66,7 +67,7 @@ max_mods: 1
 # the "residues" dictionary.
 # Example: "M:M[Oxidation],nterm:[Carbamyl]-"
 allowed_fixed_mods: "C:C[Carbamidomethyl]"
-allowed_var_mods: "M:M[Oxidation],N:N[Deamidated],Q:Q[Deamidated],nterm:[Acetyl]-,nterm:[Carbamyl]-,nterm:[Ammonia-loss]-,nterm:[+25.980265]-"
+allowed_var_mods: "M:M[Oxidation],N:N[Deamidated],Q:Q[Deamidated],nterm:[Acetyl]-,nterm:[Carbamyl]-,nterm:[Ammonia-loss]-"
 
 
 ###
@@ -121,17 +122,26 @@ n_layers: 9
 # Dropout rate for model weights.
 dropout: 0.0
 # Number of dimensions to use for encoding peak intensity.
-dim_intensity:
+# If ``None``, the intensity will be projected up to ``dim_model`` using
+# a linear layer, then summed with the m/z encoding for each peak.
+dim_intensity: null
 # The number of iterations for the linear warm-up of the learning rate.
 warmup_iters: 100_000
 # The number of iterations for the cosine half period of the learning rate.
 cosine_schedule_period_iters: 600_000
-# Learning rate for weight updates during training.
+# Learning rate for the AdamW group: embeddings, output head, and vectors.
 learning_rate: 5e-4
 # Regularization term for weight updates.
 weight_decay: 1e-5
-# Amount of label smoothing when computing the training loss.
-train_label_smoothing: 0.01
+# Learning rate for the Muon group (hidden matrices), on its own scale.
+muon_lr: 0.002
+# Momentum for the Muon group.
+muon_momentum: 0.95
+# Decoder layers (1-based) that also score their hidden states for an
+# auxiliary CTC loss. Empty disables it.
+inter_ctc_layers: [1, 3, 5, 7]
+# Share of the training loss carried by those auxiliary predictions.
+inter_ctc_weight: 0.5
 
 # TRAINING/INFERENCE OPTIONS
 # Number of spectra in one training batch.
@@ -157,11 +167,11 @@ calculate_precision: false
 accumulate_grad_batches: 1
 # The value at which to clip gradients. Leave blank / set to `None` to disable
 # gradient clipping.
-gradient_clip_val: 1.0 
+gradient_clip_val: 2.0
 # The gradient clipping algorithm to use.
 # Must be one of: "value", "norm", or `None`.
 # "value": The gradient values are clipped to the range [-gradient_clip_val, gradient_clip_val]
-# "norm": If the total L2 norm of the gradients exceeds gradient_clip_val, the gradients 
+# "norm": If the total L2 norm of the gradients exceeds gradient_clip_val, the gradients
 #         are rescaled so the total L2 norm equals gradient_clip_val
 gradient_clip_algorithm: "norm"
 # Floating point precision.
@@ -170,9 +180,9 @@ gradient_clip_algorithm: "norm"
 precision: "32-true"
 
 # Replace I by L in peptide sequences.
-replace_isoleucine_with_leucine: true
+replace_isoleucine_with_leucine: false
 # Replace deamidated N and Q by D and E in peptide sequences.
-replace_n_and_q_deamidated_with_d_and_e: false
+replace_n_and_q_deamidated_with_d_and_e: true
 # MassIVE-KB style tokenizer, otherwise ProForma syntax.
 massivekb_tokenizer: false
 
@@ -206,11 +216,6 @@ residues:
   "[Acetyl]-": 42.010565                  # Acetylation
   "[Carbamyl]-": 43.005814                # Carbamylation
   "[Ammonia-loss]-": -17.026549           # Ammonia loss
-  # NOTE: the token NAME retains the older number; the MASS is authoritative and now correct.
-  # 43.005814 + (-17.026549) = 25.979265 exactly. The name retains the older value because it appears
-  # in released checkpoint vocabularies and renaming it would invalidate them.
-  "[+25.980265]-": 25.979265              # Carbamylation and ammonia loss: 43.005814 - 17.026549
-  #"[Carbamyl][Ammonia-loss]-": 25.979265  # Carbamylation and ammonia loss (alias; see #654)
 
 # When fine-tuning with a vocabulary that extends the checkpoint's, map each
 # new token to an existing token whose weights should be used for initialization.
