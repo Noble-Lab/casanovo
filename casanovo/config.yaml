@@ -74,7 +74,7 @@ max_mods: 1
 # the "residues" dictionary.
 # Example: "M:M[Oxidation],nterm:[Carbamyl]-"
 allowed_fixed_mods: "C:C[Carbamidomethyl]"
-allowed_var_mods: "M:M[Oxidation],N:N[Deamidated],Q:Q[Deamidated],nterm:[Acetyl]-,nterm:[Carbamyl]-,nterm:[Ammonia-loss]-,nterm:[+25.980265]-"
+allowed_var_mods: "M:M[Oxidation],N:N[Deamidated],Q:Q[Deamidated],nterm:[Acetyl]-,nterm:[Carbamyl]-,nterm:[Ammonia-loss]-"
 
 
 ###
@@ -187,9 +187,9 @@ gradient_clip_algorithm: "norm"
 precision: "32-true"
 
 # Replace I by L in peptide sequences.
-replace_isoleucine_with_leucine: true
+replace_isoleucine_with_leucine: false
 # Replace deamidated N and Q by D and E in peptide sequences.
-replace_n_and_q_deamidated_with_d_and_e: false
+replace_n_and_q_deamidated_with_d_and_e: true
 # MassIVE-KB style tokenizer, otherwise ProForma syntax.
 massivekb_tokenizer: false
 
@@ -223,11 +223,6 @@ residues:
   "[Acetyl]-": 42.010565                  # Acetylation
   "[Carbamyl]-": 43.005814                # Carbamylation
   "[Ammonia-loss]-": -17.026549           # Ammonia loss
-  # NOTE: the token NAME retains the older number; the MASS is authoritative and now correct.
-  # 43.005814 + (-17.026549) = 25.979265 exactly. The name retains the older value because it appears
-  # in released checkpoint vocabularies and renaming it would invalidate them.
-  "[+25.980265]-": 25.979265              # Carbamylation and ammonia loss: 43.005814 - 17.026549
-  #"[Carbamyl][Ammonia-loss]-": 25.979265  # Carbamylation and ammonia loss (alias; see #654)
 
 # When fine-tuning with a vocabulary that extends the checkpoint's, map each
 # new token to an existing token whose weights should be used for initialization.
