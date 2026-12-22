@@ -43,14 +43,6 @@ devices:
 
 
 ###
-# The following parameters are unique to Casanovo's de novo sequencing mode.
-###
-
-# Number of beams used in beam search.
-n_beams: 1
-
-
-###
 # The following parameters are unique to Casanovo's database search mode.
 ###
 

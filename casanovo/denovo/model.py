@@ -102,8 +102,6 @@ class Spec2Pep(pl.LightningModule):
         many isotope spacings (1.00335 Da) of the neutral precursor mass.
     min_peptide_len : int
         The minimum length of predicted peptides.
-    n_beams : int
-        Number of beams used during beam search decoding.
     top_match : int
         Number of PSMs to return for each spectrum. Used by database
         search only: CTC decoding returns at most one.
@@ -154,7 +152,6 @@ class Spec2Pep(pl.LightningModule):
         precursor_mass_tol: float = 50,
         isotope_error_range: Tuple[int, int] = (0, 3),
         min_peptide_len: int = 6,
-        n_beams: int = 1,
         top_match: int = 1,
         n_log: int = 10,
         warmup_iters: int = 100_000,
@@ -260,7 +257,6 @@ class Spec2Pep(pl.LightningModule):
             )
         self.isotope_error_range = isotope_error_range
         self.min_peptide_len = min_peptide_len
-        self.n_beams = n_beams
         self.top_match = top_match
 
         # Logging.

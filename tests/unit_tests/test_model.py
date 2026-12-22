@@ -569,7 +569,6 @@ def test_train_val_step_functions():
     """Test train and validation step functions operating on batches."""
     tokenizer = depthcharge.tokenizers.peptides.MskbPeptideTokenizer()
     model = Spec2Pep(
-        n_beams=1,
         residues="massivekb",
         min_peptide_len=4,
         tokenizer=tokenizer,

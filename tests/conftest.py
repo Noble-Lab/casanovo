@@ -335,7 +335,6 @@ def _get_config_file(file_path, file_name, additional_cfg=None):
         "top_match": 1,
         "accelerator": "cpu",
         "devices": None,
-        "n_beams": 1,
         "enzyme": "trypsin",
         "digestion": "full",
         "missed_cleavages": 0,

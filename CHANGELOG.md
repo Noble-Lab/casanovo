@@ -49,6 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Removed the override that forced `accelerator: "auto"` to `"cpu"` on Apple Silicon devices.
 - Removed `train_label_smoothing`, since the CTC loss has no label smoothing. A config file that still sets it gets a warning and the value is ignored.
+- Removed `n_beams`, since CTC decoding replaced beam search. A config file that still sets it gets a warning and the value is ignored.
 
 ## [5.2.2] - 2026-11-24
 

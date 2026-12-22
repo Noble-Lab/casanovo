@@ -32,14 +32,6 @@ devices:
 
 
 ###
-# The following parameters are unique to Casanovo's de novo sequencing mode.
-###
-
-# Number of beams used in beam search.
-n_beams: 1
-
-
-###
 # The precursor mass window, for precise mass control in de novo sequencing
 # and for candidate selection in database search.
 ###

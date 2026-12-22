@@ -128,13 +128,18 @@ def test_deprecated(tmp_path, tiny_config):
         open(filename, "w", encoding="utf-8") as f_out,
     ):
         cfg = yaml.safe_load(f_in)
-        # A pre-CTC config still sets label smoothing.
+        # A pre-CTC config still sets label smoothing and beams.
         cfg["train_label_smoothing"] = 0.01
+        cfg["n_beams"] = 5
         yaml.safe_dump(cfg, f_out)
 
-    with pytest.warns(DeprecationWarning, match="train_label_smoothing"):
+    with (
+        pytest.warns(DeprecationWarning, match="train_label_smoothing"),
+        pytest.warns(DeprecationWarning, match="n_beams"),
+    ):
         config = Config(filename)
     assert "train_label_smoothing" not in config._params
+    assert "n_beams" not in config._params
 
 
 def test_val_check_interval(tmp_path, tiny_config):

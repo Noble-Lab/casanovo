@@ -24,6 +24,7 @@ _config_deprecated = dict(
     model_save_folder_path=None,
     reverse_peptides=None,
     train_label_smoothing=None,
+    n_beams=None,
 )
 
 
@@ -89,7 +90,6 @@ class Config:
         top_match=int,
         accelerator=str,
         devices=int,
-        n_beams=int,
         enzyme=str,
         digestion=str,
         missed_cleavages=int,
