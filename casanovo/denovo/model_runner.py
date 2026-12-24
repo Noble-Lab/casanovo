@@ -710,6 +710,9 @@ class ModelRunner:
             if self.config.lance_dir is None
             else self.config.lance_dir
         )
+        # A loaded checkpoint can have fewer charge embeddings than requested
+        # in the config. Preserve any stricter user-defined filter.
+        max_charge = min(self.config.max_charge, self.model.hparams.max_charge)
         self.loaders = DeNovoDataModule(
             train_paths=train_paths,
             valid_paths=valid_paths,
@@ -723,7 +726,7 @@ class ModelRunner:
             max_mz=self.config.max_mz,
             min_intensity=self.config.min_intensity,
             remove_precursor_tol=self.config.remove_precursor_tol,
-            max_charge=self.config.max_charge,
+            max_charge=max_charge,
             tokenizer=tokenizer,
             shuffle=self.config.shuffle,
             shuffle_buffer_size=self.config.shuffle_buffer_size,
